@@ -959,7 +959,9 @@ def as_image_path(t):
         t = urllib.parse.unquote(t[7:])
     if len(t) > 1 and t[0] == t[-1] and t[0] in "'\"":
         t = t[1:-1]
-    t = os.path.expanduser(re.sub(r"\\(.)", r"\1", t))
+    if os.name != "nt":  # on Windows "\\" is the path separator, not a shell escape
+        t = re.sub(r"\\(.)", r"\1", t)
+    t = os.path.expanduser(t)
     return t if t.lower().endswith(IMG_EXT) and os.path.isfile(t) else None
 
 
@@ -9978,7 +9980,7 @@ for line in sys.stdin:
 
         def test_cmd_price_runs_with_argument(self):
             STATE.chat = {"id": "cp", "messages": []}
-            cmd_price(STATE.chat, "")  # shows the summary; must not crash
+            cmd_price(STATE.chat, "1")  # an argument skips the interactive menu (an empty one would wait for a key press); must not crash
 
     # ---------------------------------------------------------------- model helpers
     class TestModels(Base):
