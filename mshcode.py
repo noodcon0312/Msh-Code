@@ -704,6 +704,25 @@ def env_line():
     return "\nENVIRONMENT: %s, shell: %s\n" % (platform.platform(), "cmd/powershell" if os.name == "nt" else "bash/sh")
 
 
+def about_block():
+    """Project links and a guide to MshCode's own config files and folders, shown to the main AI under TOOLS."""
+    return ("\nMSHCODE\nGitHub: https://github.com/noodcon0312/Msh-Code\nRunning file: %(file)s\n"
+            "Config and data (when the user asks where something is stored or how to change it):\n"
+            "- Data folder: %(home)s (the MSH_HOME environment variable overrides it).\n"
+            "- config.json: model (current model: base_url, model, api_key as a key or env:NAME, max_tokens, temperature, top_p, top_k, effort, tool_mode auto|native|text, sub, context), "
+            "models (saved models by name), text_models, skills and memory (entries by name), mcp ({name: {target: command or URL, key: token or env:NAME}}), current_chat, "
+            "search_engines (fallback order), FastAI-Model (name of a saved model), settings (max_steps, sub_max_steps, show_think, auto_compact, ask_cmd, cmd_readonly_extra, "
+            "skill_pack, freeze_system, keys, guard, sandbox_win, sandbox_ro, sandbox_net).\n"
+            "- chats/: one JSON file per chat (live messages and the compacted archive). cmdok/: commands approved with Always, per chat. shadow/ and undo/: /redo checkpoints. "
+            "images/: images from /img. history: input history. oauth.json: MCP login tokens. price.json: money spent and the maximum per chat. market_index.json: /market skill names. "
+            "vendor/mshbox.py: the downloaded Windows sandbox. debug.log: errors.\n"
+            "- Skills are read from .agents/skills or .claude/skills in the project (and its parents), %(home)s/skills (installed with /skill add), then ~/.agents/skills and ~/.claude/skills. "
+            "AGENTS.md in the project is added to your instructions.\n"
+            "- Prefer the menus over hand-editing: /model, /setting, /skill, /market, /memory, /mcp, /price, /mode. If the user edits config.json by hand, they must restart MshCode. "
+            "config.json holds API keys: never print them. /export saves everything into one zip and /import restores it.\n"
+            ) % {"file": os.path.abspath(__file__), "home": HOME}
+
+
 def skills_line(head="SKILLS (read with the skill tool)"):
     return skills_summary(head)
 
@@ -734,7 +753,7 @@ def sys_parts(mode):
 
 
 def render_system(mode, parts, doc):
-    out = BASE_PROMPT.format(parts["date"], parts["cwd"]) + "\n" + doc + env_line() + parts["skills"] + parts["perm"]
+    out = BASE_PROMPT.format(parts["date"], parts["cwd"]) + "\n" + doc + env_line() + (about_block() if mode in ("native", "text") else "") + parts["skills"] + parts["perm"]
     mem = parts["memory"]
     out += "\n\nMEMORY (things the user asked MshCode to remember):\n" + ("\n".join("[%s] %s" % kv for kv in mem.items())[:8000] if mem else "(empty)")
     if parts["mcp"] is not None:
