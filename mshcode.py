@@ -8,6 +8,7 @@ import locale, zlib, zipfile, difflib, filecmp
 import secrets, tarfile, tempfile, webbrowser, http.server, traceback
 from html.parser import HTMLParser
 from html import unescape
+import xml.etree.ElementTree as _ET
 from datetime import datetime
 from collections import Counter
 
@@ -42,7 +43,8 @@ HOME = os.environ.get("MSH_HOME") or os.path.join(os.path.expanduser("~"), ".msh
 CFG_PATH, CHAT_DIR = os.path.join(HOME, "config.json"), os.path.join(HOME, "chats")
 SHADOW_DIR, IMG_DIR, UNDO_DIR = (os.path.join(HOME, d) for d in ("shadow", "images", "undo"))
 HIST_PATH = os.path.join(HOME, "history")
-for _d in (HOME, CHAT_DIR, SHADOW_DIR, IMG_DIR, UNDO_DIR):
+EXT_DIR = os.path.join(HOME, "extension")
+for _d in (HOME, CHAT_DIR, SHADOW_DIR, IMG_DIR, UNDO_DIR, EXT_DIR):
     os.makedirs(_d, exist_ok=True)
 
 LOG_PATH, LOG_MAX, _LOG_SEEN = os.path.join(HOME, "debug.log"), 512 * 1024, {}
@@ -2116,7 +2118,7 @@ def popen(cmd, cwd, script=None, **kw):
     kw.update(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env)
     if os.name == "nt":
         if win_box_for(cwd):
-            return win_box_popen(cmd, cwd, script, {k: env[k] for k in ("PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "PYTHONUTF8", "PYTHONIOENCODING", "LC_ALL") if k in env})
+            return win_box_popen(cmd, cwd, script, {k: env[k] for k in ("PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "PYTHONUTF8", "PYTHONIOENCODING", "LC_ALL", "MSH_INPUT") if k in env})
         if script and "\n" in script:
             fd, bat = tempfile.mkstemp(suffix=".bat", prefix="msh_")
             with os.fdopen(fd, "w", encoding="utf-8", newline="\r\n") as f:
@@ -2752,11 +2754,14 @@ def cmd_ask(cmd, cwd=None, stop=None, who=""):
     """'' = run it now (read-only, remembered with Always in this chat, or the user just allowed it); else the message that goes back to the AI.
     Under 300 characters: Allow / Always / Deny (only Always is remembered). 300 or more: Allow / Deny, nothing is remembered."""
     cwd = cwd or STATE.cwd
-    if not ask_active(cwd) or readonly_ok(cmd) or cmdok_has(cmd, cwd):
+    verdict = safecmd_verdict(cmd)  # safecmd.json(l) of the extensions that are on
+    if verdict == "safe":
         return ""
-    can_remember = len(cmd) < CMDOK_MAX_LEN and bool(cmdok_chat_id())
+    if verdict != "ask" and (not ask_active(cwd) or readonly_ok(cmd) or cmdok_has(cmd, cwd)):
+        return ""
+    can_remember = verdict != "ask" and len(cmd) < CMDOK_MAX_LEN and bool(cmdok_chat_id())
     lines = (cmd if len(cmd) <= 800 else cmd[:800] + "\n... (+%d more characters)" % (len(cmd) - 800)).splitlines() or [cmd]
-    lines += ["", "in: " + cwd]
+    lines += ["", "in: " + cwd] + (["a safecmd rule asks about this command"] if verdict == "ask" else [])
     labels = ["Allow", "Always", "Deny"] if can_remember else ["Allow", "Deny"]
     if can_remember:
         lines.append("Allow = this once.  Always = also run this exact command here without asking for the rest of this chat.")
@@ -2771,6 +2776,9 @@ def cmd_ask(cmd, cwd=None, stop=None, who=""):
 
 def guard_deny(cmd, cwd=None):
     """'' to run the command, else the message that goes back to the AI."""
+    why = safecmd_refuse(cmd)
+    if why:
+        return why
     if STATE.perm == "all" or not cfg_settings().get("guard", True) or getattr(_BOX, "off", False) or boxed(cwd):
         return ""
     why = guard_check(cmd)
@@ -2784,7 +2792,7 @@ def run_cmd(cmd, background=0, approved=False, timeout=None):
     cmd = clean_cmd(cmd)
     if not cmd:
         return "empty command"
-    deny = "" if approved else guard_deny(cmd)
+    deny = safecmd_refuse(cmd) if approved else guard_deny(cmd)
     if deny:
         return deny
     if not approved:
@@ -7562,7 +7570,7 @@ def exec_parallel(items, fn, stop, width=PAR_WIDTH):
     return ["(the user interrupted this command)" if r is None else r for r in out]
 
 
-def run_turn(chat, text, images=None, pre=""):
+def run_turn(chat, text, images=None, pre="", api_text=None):
     images = images or []
     STATE.chat = chat
     note = bg_take(notes=text is not None)  # background commands that finished earlier (+ what Fast AI did): merge into this message
@@ -7580,8 +7588,10 @@ def run_turn(chat, text, images=None, pre=""):
     umsg = {"role": "user", "content": (note + "\n" if note else "") + (clock_note(chat) if text is not None else "") + (pre + "\n" if pre and text is not None else "") + ("<user>%s</user>" % text if text is not None else "")}
     if images:
         umsg["images"] = images
+    if text is not None and api_text and api_text != text:
+        umsg["ext"] = [text, api_text]  # the chat keeps what the user typed; the model gets api_text (see ext_view)
     chat["messages"].append(umsg)
-    keep0 = umsg["content"]  # what the user is asking for, without the Change message (kept when compacting mid-turn)
+    keep0 = ext_text(umsg)  # what the user is asking for, without the Change message (kept when compacting mid-turn)
     if chat["title"] == "(new)" and text:
         chat["title"] = text.strip().replace("\n", " ")[:50]
         fastai_name_chat(chat, text)  # Fast AI renames it in the background
@@ -7601,7 +7611,7 @@ def run_turn(chat, text, images=None, pre=""):
                 chat["messages"].append({"role": "user", "content": delta})
         pr = Printer(filter_tools=(mode == "text"))
         try:
-            reply, calls = chat_stream(chat["messages"], build_system(mode), pr, mode,
+            reply, calls = chat_stream(ext_view(chat["messages"]), build_system(mode), pr, mode,
                                        tools=stable_tools() if mode == "native" and freeze_on() else None)
         except Stopped as e:
             pr.end()
@@ -7685,6 +7695,7 @@ def run_turn(chat, text, images=None, pre=""):
         save_chat(chat)
     else:
         p("ran %d steps, stopping. Type again to let MshCode continue." % main_steps(), DIM)
+    EXT["stopped"] = STATE.stop.is_set()
     if STATE.stop.is_set() and chat["messages"] and chat["messages"][-1]["role"] == "tool":  # stopped mid-turn: tell the model the work may be unfinished
         chat["messages"].append({"role": "user", "content": "<system>the user pressed stop mid-turn; the work above may be unfinished, check again before continuing.</system>"})
     save_chat(chat)
@@ -7966,14 +7977,14 @@ def cmd_compact(chat, keep=""):
         return p("nothing to compact yet", DIM)
     ask_msg = {"role": "user", "content": COMPACT_ASK.replace("{repo}", repo_state())}
     p("compacting %d messages ..." % n, DIM)
-    fm, s = fastai_big(chat["messages"] + [ask_msg]), ""
+    fm, s = fastai_big(ext_view(chat["messages"]) + [ask_msg]), ""
     if fm:  # Fast AI (context window larger than the whole chat) writes the summary; if it cannot (API error) the main model does
         try:
-            s = strip_tool(chat_stream(chat["messages"] + [ask_msg], build_system("compact"), None, "text", model=fm[1])[0])
+            s = strip_tool(chat_stream(ext_view(chat["messages"]) + [ask_msg], build_system("compact"), None, "text", model=fm[1])[0])
         except ApiError:
             dbg()
     if not s:
-        s = strip_tool(chat_stream(chat["messages"] + [ask_msg], build_system("compact"), None, "text")[0])
+        s = strip_tool(chat_stream(ext_view(chat["messages"]) + [ask_msg], build_system("compact"), None, "text")[0])
     if not s:
         return say_fail("the model could not summarize")
     # the old messages and checkpoints are kept: they move to chat["archive"] (never sent to the model),
@@ -8938,9 +8949,124 @@ def cmd_reload(chat):
     os.execv(argv[0], argv)
 
 
+# ------------------------------------------------------------------ /update: is there a newer MshCode on GitHub?
+# The version is identified by content, not by a number: the SHA256 of this file (line endings ignored) is compared with the file at the latest commits.
+# The new file is downloaded from the exact commit that was shown (never from "main", which can move between the check and the download),
+# must compile, and the current file is copied to ~/.mshcode/backups first.
+UPDATE_REPO, UPDATE_FILE = "noodcon0312/Msh-Code", "mshcode.py"
+UPDATE_FEED = "https://github.com/%s/commits/main.atom" % UPDATE_REPO
+UPDATE_RAW = "https://raw.githubusercontent.com/%s/%%s/%s" % (UPDATE_REPO, UPDATE_FILE)
+UPDATE_SCAN, UPDATE_MAX = 8, 8 << 20  # how many of the latest commits are compared with this file; biggest file accepted
+UPDATE_SELF = os.path.realpath(__file__)
+UPDATE_ERR = FETCH_ERR + (_ET.ParseError,)
+
+
+def update_get(url, limit):
+    req = urllib.request.Request(url, headers={"User-Agent": "mshcode"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("the answer is bigger than %d bytes" % limit)
+    return data
+
+
+def update_hash(data):
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()  # git may have turned the line endings into CRLF on Windows
+
+
+def update_commits():
+    """[{sha, title, time, body}] of the latest commits on main, newest first (GitHub's Atom feed: no login, no API limit)."""
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    out = []
+    for e in _ET.fromstring(update_get(UPDATE_FEED, 1 << 20)).findall("a:entry", ns):
+        sha = (e.findtext("a:id", "", ns) or "").rsplit("/", 1)[-1]
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            continue
+        title = " ".join((e.findtext("a:title", "", ns) or "").split())
+        body = unescape(re.sub(r"<[^>]+>", "", e.findtext("a:content", "", ns) or "")).replace("\r", "").strip()
+        out.append({"sha": sha, "title": title, "time": (e.findtext("a:updated", "", ns) or "")[:16].replace("T", " "),
+                    "body": body[len(title):].strip() if body.startswith(title) else body})
+    return out
+
+
+def update_install(data, sha, old_hash):
+    """Replace this file with `data`. Returns (backup path, '') or ('', error text). Nothing is touched when the new file is not valid Python."""
+    try:
+        text = data.decode("utf-8-sig")
+        compile(text, UPDATE_FILE, "exec")
+        if "def main(" not in text:
+            raise ValueError("there is no main()")
+    except (ValueError, SyntaxError) as e:
+        return "", "refused: the downloaded file is not a valid MshCode (%s)" % e
+    back = os.path.join(HOME, "backups", "mshcode-%s-%s.py" % (time.strftime("%Y%m%d-%H%M%S"), old_hash[:8]))
+    tmp = UPDATE_SELF + ".new"
+    try:
+        os.makedirs(os.path.dirname(back), exist_ok=True)
+        shutil.copy2(UPDATE_SELF, back)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        try:
+            shutil.copymode(UPDATE_SELF, tmp)
+        except OSError:
+            dbg()
+        os.replace(tmp, UPDATE_SELF)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return "", "cannot replace %s: %s" % (UPDATE_SELF, e)
+    return back, ""
+
+
+def cmd_update(chat):
+    p("%s checking GitHub (%s) ..." % (DOT, UPDATE_REPO), DIM)
+    try:
+        with open(UPDATE_SELF, "rb") as f:
+            mine = update_hash(f.read())
+        commits = update_commits()
+        if not commits:
+            return say_fail("GitHub returned no commits")
+        match, newest = None, b""
+        for i, c in enumerate(commits[:UPDATE_SCAN]):
+            data = update_get(UPDATE_RAW % c["sha"], UPDATE_MAX)
+            newest = data if i == 0 else newest
+            if update_hash(data) == mine:
+                match = i
+                break
+    except UPDATE_ERR as e:
+        dbg()
+        return say_fail("could not check GitHub: %s" % e)
+    top = commits[0]
+    if match == 0:
+        say_ok("up to date: %s %s (%s)" % (top["sha"][:7], top["title"], top["time"]))
+        return p("  SHA256 %s" % mine, DIM)
+    shown = commits[:match] if match else commits[:5]
+    if match:
+        p("%s %d newer version%s on GitHub (this file is %s %s):" % (DOT, match, "" if match == 1 else "s", commits[match]["sha"][:7], commits[match]["title"]), ACC)
+    else:
+        p("%s this file is not one of the last %d versions on GitHub (it was changed here, or it is older). Latest versions:" % (DOT, min(UPDATE_SCAN, len(commits))), ACC)
+    for c in shown:
+        p("  %s %s  %s" % (c["sha"][:7], c["title"], c["time"]), BOLD)
+        for ln in [x.strip() for x in c["body"].splitlines() if x.strip()][:6]:
+            p("    " + ln[:100], DIM)
+    lines = ["to: %s %s" % (top["sha"][:7], top["title"]), "SHA256 of the new file: " + update_hash(newest), "your current file is copied to %s first" % short_path(os.path.join(HOME, "backups"))]
+    if not match:
+        lines.append("your copy is not a published version: anything you changed in it is replaced (the copy keeps it)")
+    if choose("Update MshCode", lines, Menu(["Update", "Cancel"], sel=1, horizontal=True)) != 0:
+        return
+    back, err = update_install(newest, top["sha"], mine)
+    if err:
+        return say_fail(err)
+    say_ok("updated to %s %s" % (top["sha"][:7], top["title"]))
+    p("  old file saved as %s" % short_path(back), DIM)
+    if choose("", [], Menu(["Restart now", "Later"], title="Restart to use the new version?"), box=False) == 0:
+        cmd_reload(chat)
+
+
 HELP = [("/connect", "models by hand: add, edit, delete (base url, key, effort, sub...)"), ("/login", "sign in: OpenAI, OpenRouter, Github Copilot (then pick a model)"),
         ("/model", "models available to your signed-in accounts: pick one to use"), ("/logout", "sign out of one account"),
-        ("/reload", "restart MshCode (same chat; picks up code and config changes)"), ("/skill", "skills: edit by hand, or add/find/list/remove/update (skills.sh, GitHub)"),
+        ("/reload", "restart MshCode (same chat; picks up code and config changes)"), ("/update", "check GitHub for a newer MshCode and install it (your file is backed up first)"), ("/skill", "skills: edit by hand, or add/find/list/remove/update (skills.sh, GitHub)"),
         ("/market", "browse and install curated skills (MSH Awesome Skills, Anthropic plugins); /market <keyword>"),
         ("/history", "show the chat again, including the compacted part (/history all, /history 50)"),
         ("/memory", "add, edit, delete memory"), ("/mcp", "MCP servers: edit by hand, or login/logout/status (OAuth)"), ("/compact", "compact the chat into a summary"),
@@ -8950,6 +9076,7 @@ HELP = [("/connect", "models by hand: add, edit, delete (base url, key, effort, 
         ("/redo", "roll back the latest turn (chat + files)"),
         ("/diff", "files the AI created, changed or deleted in the latest turn, with +added -removed lines (/diff all: whole chat)"),
         ("/doctor", "check the setup and run the self-tests right here (-v, -f, -k PATTERN like `python mshcode.py test`)"),
+        ("/extension", "extensions: turn on/off or delete (rules in ~/.mshcode/extension/<name>/)"),
         ("/goal", "a goal to pursue until it is done or honestly impossible, then a full report: /goal <goal>"),
         ("/setting", "settings: step counts, think, shortcuts"), ("/key", "show shortcuts"), ("/mode", "show/change permission mode: ro | default | all"), ("/clear", "clear the screen"), ("/exit", "exit")]
 
@@ -9163,16 +9290,19 @@ def banner(chat):
 
 
 # ------------------------------------------------------------------ run one turn + main loop
-def run_live(chat, text, images=None, pre=""):
+def run_live(chat, text, images=None, pre="", api_text=None):
     """AI turn on a background thread; the main thread reads keys: the input line at the bottom stays open (queue, /btw, stop)."""
     global LIVE
     STATE.stop.clear()
+    EXT["stopped"] = False
+    cp0 = len(chat["checkpoints"])
     if not tty_ok():
-        return run_turn(chat, text, images, pre)
+        run_turn(chat, text, images, pre, api_text)
+        return ext_after_turn(chat, text, cp0)
 
     def work():
         try:
-            run_turn(chat, text, images, pre)
+            run_turn(chat, text, images, pre, api_text)
         except Exception:  # boundary: the end of the AI thread (KeyboardInterrupt is handled by the key loop)
             crash("the AI turn")
     lv = Live(chat)
@@ -9199,10 +9329,375 @@ def run_live(chat, text, images=None, pre=""):
         STATE.stop.clear()
     if lv.buf.strip() and not STATE.queue:  # half-typed text when the AI finishes: move it to the next input box
         STATE.prefill = lv.buf
+    ext_after_turn(chat, text, cp0)  # extension rules on the AI's answer
     while STATE.queue:
         t, im = STATE.queue.pop(0)
         p(PROMPT + " " + t, ACC)
-        run_live(chat, t, im)
+        run_live(chat, t, im, api_text=ext_input(t))
+
+
+# ------------------------------------------------------------------ extensions: ~/.mshcode/extension/<name>/{custom.json|custom.jsonl, describe.md}
+# A rule is one JSON object. Four condition columns (comma separated keywords, true only when ALL of them are in the text; case-insensitive, whole words):
+#   input_desire, input_undesire  -> checked against what the user typed
+#   output_desire, output_undesire -> checked against what the AI answered in the turn
+# Three action columns, each "need <column>=true|false, ... , <target>":
+#   add_input -> the file's text replaces the matched keywords (also makes "/keyword" a slash command)
+#   send      -> the file's text is sent to the AI
+#   run       -> the command is run and the command + its result are sent to the AI (the command sees the user's text in $MSH_INPUT)
+# When every condition is about input_*, the action happens BEFORE the turn and its text is put in front of the message the model gets.
+# When a condition is about output_*, it happens AFTER the turn, as an automatic message. The chat always keeps what the user typed:
+# the expanded text exists only in the call to the model (message["ext"] = [typed, expanded]).
+EXT_VARS = ("input_desire", "input_undesire", "output_desire", "output_undesire")
+EXT_ACTIONS = ("add_input", "send", "run")
+EXT_CHAIN_MAX, EXT_FILE_MAX, EXT_ENV_MAX = 5, 200 * 1024, 30000  # automatic messages per user message; biggest file to send; longest $MSH_INPUT
+EXT = {"hit": False, "fired": set(), "depth": 0, "stopped": False, "raw": ""}
+EXT_COND_RE = re.compile(r"\s*(\w+)\s*=\s*(true|false)\s*(?:,|&|$)", re.I)
+
+
+def ext_keywords(v):
+    items = v if isinstance(v, (list, tuple)) else str(v or "").split(",")
+    return [str(k).strip() for k in items if str(k).strip()]
+
+
+def ext_kw_re(k):
+    return re.compile(r"(?<!\w)" + re.escape(k) + r"(?!\w)", re.I)
+
+
+def ext_describe(path):
+    """describe.md -> (front matter dict, body)."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+    except IO_ERR:
+        return {}, ""
+    m = re.match(r"---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)(.*)", text, re.S)
+    if not m:
+        return {}, text.strip()
+    meta = {}
+    for ln in m.group(1).splitlines():
+        k, sep, val = ln.partition(":")
+        if sep:
+            meta[k.strip().lower()] = val.strip()
+    return meta, m.group(2).strip()
+
+
+def ext_rules(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+    except IO_ERR:
+        dbg()
+        return []
+    try:
+        data = json.loads(text)  # a whole JSON file (one object or a list)
+        items = data if isinstance(data, list) else [data]
+    except ValueError:  # JSON Lines: one object per line
+        items = []
+        for ln in text.splitlines():
+            if ln.strip():
+                try:
+                    items.append(json.loads(ln))
+                except ValueError:
+                    dbg()
+    return [r for r in items if isinstance(r, dict)]
+
+
+def ext_folders(every=False):
+    """[(folder name, path, on)] of the extension folders. Turned-off ones (/extension) are left out unless every=True."""
+    try:
+        names = sorted(os.listdir(EXT_DIR))
+    except OSError:
+        return []
+    off, out = set(cfg_settings().get("ext_off") or []), []
+    for n in names:
+        d = os.path.join(EXT_DIR, n)
+        if not n.startswith(".") and os.path.isdir(d) and (every or n not in off):
+            out.append((n, d, n not in off))
+    return out
+
+
+def ext_load(every=False):
+    """[{id, name, dir, on, meta, about, rules, safecmd}] for the extension folders that have a custom.json(l) and/or a safecmd.json(l)."""
+    out = []
+    for n, d, on in ext_folders(every):
+        f = next((q for q in (os.path.join(d, "custom.jsonl"), os.path.join(d, "custom.json")) if os.path.isfile(q)), None)
+        rules = ext_rules(f) if f else []
+        safe = [q for q in (os.path.join(d, "safecmd.jsonl"), os.path.join(d, "safecmd.json")) if os.path.isfile(q)]
+        if rules or safe:
+            meta, about = ext_describe(os.path.join(d, "describe.md"))
+            out.append({"id": n, "name": meta.get("name") or n, "dir": d, "on": on, "meta": meta, "about": about, "rules": rules, "safecmd": safe})
+    return out
+
+
+def ext_parse_action(spec):
+    """'need input_desire=true, C:/a.md' -> ({'input_desire': True}, 'C:/a.md'). The target may itself contain commas."""
+    s = re.sub(r"^\s*need\b\s*", "", str(spec or ""), flags=re.I)
+    conds = {}
+    while True:
+        m = EXT_COND_RE.match(s)
+        if not m or m.group(1).lower() not in EXT_VARS:
+            break
+        conds[m.group(1).lower()] = m.group(2).lower() == "true"
+        s = s[m.end():]
+    return conds, s.strip()
+
+
+def ext_vars(rule, inp, out):
+    v = {}
+    for k in EXT_VARS:
+        kws, text = ext_keywords(rule.get(k)), inp if k.startswith("input") else out
+        v[k] = bool(kws) and text is not None and all(ext_kw_re(x).search(text) for x in kws)
+    return v
+
+
+def ext_match(conds, v):
+    return bool(conds) and all(v.get(k) == want for k, want in conds.items())
+
+
+def ext_read(ext, target):
+    """(text, error) of a file named by a rule; a relative path is relative to the extension's folder."""
+    q = abspath(target.strip().strip("\"'"), ext["dir"])
+    try:
+        if os.path.getsize(q) > EXT_FILE_MAX:
+            return None, "%s is bigger than %d KB" % (q, EXT_FILE_MAX // 1024)
+        with open(q, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        return None, "cannot read %s (%s)" % (q, e.strerror or e)
+    if is_binary(raw):
+        return None, "%s is not a text file" % q
+    return decode_file(raw)[0].strip(), None
+
+
+def ext_compose(body, rest):
+    if "{input}" in body:
+        return body.replace("{input}", rest)
+    return body if not rest else body + ("\n" if "\n" in body else " ") + rest
+
+
+def ext_run_cmd(cmd, inp):
+    """Run a command of an extension like any command of the AI (safety check, asking), with the user's text in $MSH_INPUT.
+    Not written into the undo journal: it belongs to no turn yet."""
+    old, jr = os.environ.get("MSH_INPUT"), STATE.journal
+    os.environ["MSH_INPUT"], STATE.journal = (inp or "")[:EXT_ENV_MAX], None
+    try:
+        return str(run_cmd(cmd))
+    finally:
+        STATE.journal = jr
+        if old is None:
+            os.environ.pop("MSH_INPUT", None)
+        else:
+            os.environ["MSH_INPUT"] = old
+
+
+def ext_message(ext, kind, target, inp):
+    """The text a send / run action puts in front of the model: the file, or the command with its result."""
+    if kind == "send":
+        body, err = ext_read(ext, target)
+        if err:
+            say_fail("extension %s: %s" % (ext["name"], err))
+        return body or ""
+    cmd = target.strip()
+    if not cmd:
+        return ""
+    res = truncate_mid(sanitize(ext_run_cmd(cmd, inp)))
+    return "I ran this command:\n```\n%s\n```\nResult:\n```\n%s\n```" % (cmd, res)
+
+
+def ext_input(text):
+    """What the model gets for the user's text. Built-in commands are never touched; EXT['hit'] tells that a rule matched.
+    add_input rewrites the text; send / run rules that only look at input_* run now and their text goes in front of it."""
+    EXT.update(hit=False, fired=set(), depth=0, stopped=False, raw=text)
+    words = text.split(None, 1)
+    if words and words[0].startswith("/") and words[0].lower() in dict(HELP):
+        return text
+    out, blocks = text, []
+    for ext in ext_load():
+        for rule in ext["rules"]:
+            v = ext_vars(rule, text, None)
+            for kind in EXT_ACTIONS:
+                if not rule.get(kind):
+                    continue
+                conds, target = ext_parse_action(rule[kind])
+                if any(k.startswith("output") for k in conds) or not ext_match(conds, v):
+                    continue
+                EXT["hit"] = True
+                if kind == "add_input":
+                    body, err = ext_read(ext, target)
+                    if err:
+                        say_fail("extension %s: %s" % (ext["name"], err))
+                        continue
+                    rest = out
+                    if v["input_desire"]:
+                        for k in ext_keywords(rule.get("input_desire")):
+                            rest = ext_kw_re(k).sub(" ", rest)
+                        rest = re.sub(r"[ \t]{2,}", " ", rest).strip()
+                    out = ext_compose(body, rest)
+                else:
+                    p("%s extension %s: %s" % (DOT, ext["name"], kind), DIM)
+                    msg = ext_message(ext, kind, target, text)
+                    if msg:
+                        blocks.append(msg)
+    return "\n\n".join(blocks + [out]) if blocks else out
+
+
+def ext_text(m):
+    """The content of a message as the model must see it (the typed text swapped for its expansion)."""
+    pair, c = m.get("ext"), m.get("content")
+    if pair and isinstance(c, str):
+        return c.replace("<user>%s</user>" % pair[0], "<user>%s</user>" % pair[1], 1)
+    return c
+
+
+def ext_view(messages):
+    """The chat's messages for a model call. Same list when no message has an expansion."""
+    if not any(m.get("ext") for m in messages):
+        return messages
+    return [dict({k: v for k, v in m.items() if k != "ext"}, content=ext_text(m)) if m.get("ext") else m for m in messages]
+
+
+def ext_output(chat):
+    """What the AI said in the latest turn (all its replies since the user's message)."""
+    parts = []
+    for m in reversed(chat["messages"]):
+        if m["role"] == "user" and "<user>" in str(m.get("content") or ""):
+            break
+        if m["role"] == "assistant" and m.get("content"):
+            parts.append(str(m["content"]))
+    return "\n".join(reversed(parts))
+
+
+def ext_after_turn(chat, text, cp0):
+    """After a turn: the send / run rules that look at output_*, each as an automatic message to the AI."""
+    if text is None or EXT["stopped"] or len(chat["checkpoints"]) <= cp0:  # nothing asked, stopped, or the turn was cancelled
+        return
+    out, raw, jobs = ext_output(chat), EXT["raw"] or text, []
+    for ext in ext_load():
+        for i, rule in enumerate(ext["rules"]):
+            v = ext_vars(rule, raw, out)
+            for kind in ("send", "run"):
+                if not rule.get(kind):
+                    continue
+                conds, target = ext_parse_action(rule[kind])
+                key = (ext["name"], i, kind)
+                if key in EXT["fired"] or not any(k.startswith("output") for k in conds) or not ext_match(conds, v):
+                    continue
+                EXT["fired"].add(key)  # once per user message, so a rule cannot loop with the AI
+                jobs.append((ext, kind, target))
+    for ext, kind, target in jobs:
+        if EXT["stopped"]:
+            break
+        if EXT["depth"] >= EXT_CHAIN_MAX:
+            say_fail("extension: stopped after %d automatic messages" % EXT_CHAIN_MAX)
+            break
+        EXT["depth"] += 1
+        p("%s extension %s: %s" % (DOT, ext["name"], kind), DIM)
+        msg = ext_message(ext, kind, target, raw)
+        if msg:
+            run_live(chat, msg)
+
+
+def ext_help():
+    """Slash commands made by extensions (an input_desire keyword that starts with '/'), for the menu: [(command, description)]."""
+    out, seen = [], set(dict(HELP))
+    for ext in ext_load():
+        about = ext["meta"].get("description") or first_line(ext["about"], 80)
+        for rule in ext["rules"]:
+            if not rule.get("add_input"):
+                continue
+            for k in ext_keywords(rule.get("input_desire")):
+                if k.startswith("/") and " " not in k and k.lower() not in seen:
+                    seen.add(k.lower())
+                    out.append((k, ("%s: %s" % (ext["name"], about)) if about else ext["name"]))
+    return out
+
+
+def ext_set_on(ext_id, on):
+    st = cfg_settings()
+    st["ext_off"] = [x for x in (st.get("ext_off") or []) if x != ext_id] + ([] if on else [ext_id])
+    save_cfg()
+
+
+def cmd_extension():
+    """/extension: the extensions with their state; pick one to turn it on/off or delete it. Off = none of its rules work (custom, safecmd, menu)."""
+    sel = 0
+    while True:
+        exts = ext_load(every=True)
+        if not exts:
+            return p("no extension yet: make a folder with custom.jsonl (and describe.md) in %s" % short_path(EXT_DIR), DIM)
+        labels = ["%-3s %-22s %s" % ("on" if e["on"] else "off", e["name"][:22], e["meta"].get("description") or first_line(e["about"], 60)) for e in exts]
+        r = choose("", [], Menu(labels, sel=sel, title="Extensions (%d)" % len(exts), height=12, search=True), box=False)
+        if r is None:
+            return
+        sel, e = r, exts[r]
+        a = choose("", [], Menu(["Turn off" if e["on"] else "Turn on", "Delete", "Back"], title="%s (%s)" % (e["name"][:50], "on" if e["on"] else "off")), box=False)
+        if a == 0:
+            ext_set_on(e["id"], not e["on"])
+            say_ok("extension '%s' is now %s" % (e["name"], "off" if e["on"] else "on"))
+        elif a == 1:  # always asked, whatever the permission mode: this deletes the folder
+            if choose("Delete extension", [e["name"], short_path(e["dir"])], Menu(["Delete", "Cancel"], sel=1, horizontal=True)) == 0:
+                try:
+                    shutil.rmtree(e["dir"])
+                except OSError as err:
+                    say_fail("could not delete %s: %s" % (e["dir"], err))
+                    continue
+                ext_set_on(e["id"], True)  # forget the off mark
+                say_ok("deleted extension '%s'" % e["name"])
+
+
+# ---- safecmd.json / safecmd.jsonl inside an extension folder (rules of an extension that is off do not count): which commands of the AI are safe (no question), ask (always ask), refuse (never run)
+# Columns safe, ask, refuse: a regex (or a list of regexes), true when the command matches any of them, case-insensitive.
+# Order: refuse, then ask, then safe. `safe` skips only the question: the built-in safety check still blocks the most dangerous commands.
+# For safe, every part of a chain (a && b; a | b) must match and $(...) / `...` never counts, so a safe command cannot carry another one along.
+SAFECMD_KINDS = ("refuse", "ask", "safe")
+_SAFECMD = {"sig": None, "rules": {}}
+
+
+def safecmd_rules():
+    files = [q for _, d, _ in ext_folders() for q in (os.path.join(d, "safecmd.jsonl"), os.path.join(d, "safecmd.json")) if os.path.isfile(q)]
+    sig = []
+    for q in files:
+        try:
+            st = os.stat(q)
+            sig.append((q, st.st_mtime_ns, st.st_size))
+        except OSError:
+            dbg()
+    if _SAFECMD["sig"] == sig:
+        return _SAFECMD["rules"]
+    rules = {k: [] for k in SAFECMD_KINDS}
+    for q in files:
+        for row in ext_rules(q):
+            for k in SAFECMD_KINDS:
+                v = row.get(k)
+                for pat in [v] if isinstance(v, str) else v if isinstance(v, list) else []:
+                    if str(pat).strip():
+                        try:
+                            rules[k].append(re.compile(str(pat), re.I))
+                        except re.error as e:
+                            say_fail("safecmd: bad regex in %s: %r (%s)" % (k, pat, e))  # shown once: the rules are cached until the file changes
+    _SAFECMD["sig"], _SAFECMD["rules"] = sig, rules
+    return rules
+
+
+def safecmd_verdict(cmd):
+    """'refuse', 'ask', 'safe' or '' (no rule: the usual checks decide)."""
+    r = safecmd_rules()
+    if any(rx.search(cmd) for rx in r["refuse"]):
+        return "refuse"
+    if any(rx.search(cmd) for rx in r["ask"]):
+        return "ask"
+    if r["safe"] and not re.search(r"`|\$\(|<\(|>\(", cmd):
+        parts = [x.strip() for x in re.split(r"&&|\|\||[;|&\n]", cmd) if x.strip()]
+        if parts and all(any(rx.search(x) for rx in r["safe"]) for x in parts):
+            return "safe"
+    return ""
+
+
+def safecmd_refuse(cmd):
+    if safecmd_verdict(cmd) != "refuse":
+        return ""
+    return ("refused by a safecmd rule of the user. Do not try the same thing another way: "
+            "say what you wanted to do and why, and let the user decide.")
 
 
 def cmd_goal(chat, arg):
@@ -9265,13 +9760,13 @@ def slash_items(text):
     if not text.startswith("/"):
         return []
     if re.fullmatch(r"/\S*", text):
-        low = text.lower()
-        hit = [x for x in HELP if x[0].startswith(low)] or [x for x in HELP if low[1:] in x[0]]
+        low, allc = text.lower(), HELP + ext_help()
+        hit = [x for x in allc if x[0].lower().startswith(low)] or [x for x in allc if low[1:] in x[0].lower()]
         hit.sort(key=lambda x: x[0] != low)  # an exact match first
         return [(c, c, d) for c, d in hit]
     words = text.split(" ")
     cmd = words[0].lower()
-    if cmd not in dict(HELP):
+    if cmd not in dict(HELP + ext_help()):
         return []
     before, cur = words[1:-1], words[-1].lower()
     return [(" ".join([cmd] + before + [v]), v, d) for v, d in slash_args(cmd, before) if v.lower().startswith(cur)]
@@ -9622,6 +10117,10 @@ def main():
                 if bg_ready():
                     run_live(chat, None)
                 continue
+            api = ext_input(line)  # extension input rules (built-in commands are left alone); the chat keeps `line`, the model gets `api`
+            if EXT["hit"]:
+                run_live(chat, line, grab_images(line), api_text=api)
+                continue
             if re.match(r"/goal(\s|$)", line, re.I):  # also when it was pasted with several lines
                 cmd_goal(chat, line[5:])
                 continue
@@ -9643,6 +10142,8 @@ def main():
                 cmd_logout(arg)
             elif cmd == "/reload":
                 cmd_reload(chat)
+            elif cmd == "/update":
+                cmd_update(chat)
             elif cmd == "/skill" and arg.split(" ", 1)[0].lower() in ("add", "find", "search", "list", "ls", "remove", "rm", "update"):
                 cmd_skill(arg)
             elif cmd == "/mcp" and arg.split(" ", 1)[0].lower() in ("login", "logout", "status"):
@@ -9692,6 +10193,8 @@ def main():
                 cmd_import(chat, arg)
             elif cmd == "/mode":
                 cmd_mode(arg)
+            elif cmd == "/extension":
+                cmd_extension()
             else:
                 say_fail("no such command. Type / to see them.")
         except KeyboardInterrupt:
@@ -12401,11 +12904,288 @@ for line in sys.stdin:
         def test_python_version_floor(self):
             self.assertGreaterEqual(sys.version_info[:2], (3, 8))
 
+    # ---------------------------------------------------------------- extensions
+    class TestExtension(Base):
+        def make(self, rules, name="todo", prompt="How to make todo, 1:..."):
+            self.put("ext/%s/describe.md" % name, "---\nname: %s\ntags: for-example\n---\ncreate todo\nsupports Windows only\n" % name)
+            self.put("ext/%s/prompt.md" % name, prompt)
+            self.put("ext/%s/custom.jsonl" % name, "\n".join(json.dumps(r) for r in rules) + "\n")
+            return patched("EXT_DIR", self.path("ext"))
+
+        def chat_with(self, reply="ok"):
+            chat = new_chat()
+            chat["messages"] = [{"role": "user", "content": "<user>hi</user>"}, {"role": "assistant", "content": reply}]
+            chat["checkpoints"].append({})
+            return chat
+
+        def test_parse_action(self):
+            self.assertEqual(ext_parse_action("need input_desire=true, C:/a, b/p.md"), ({"input_desire": True}, "C:/a, b/p.md"))
+            self.assertEqual(ext_parse_action("need output_desire=true, input_undesire=false, echo hi"),
+                             ({"output_desire": True, "input_undesire": False}, "echo hi"))
+
+        def test_add_input_expands_the_command(self):
+            with self.make([{"input_desire": "/todo", "add_input": "need input_desire=true, prompt.md"}]):
+                out = ext_input("/todo regarding total revenue for the first quarter")
+                self.assertEqual(out, "How to make todo, 1:... regarding total revenue for the first quarter")
+                self.assertTrue(EXT["hit"])
+                self.assertEqual(ext_help()[0][0], "/todo")
+                self.assertIn("todo", ext_help()[0][1])
+
+        def test_builtin_commands_are_not_taken(self):
+            with self.make([{"input_desire": "/exit", "add_input": "need input_desire=true, prompt.md"}]):
+                self.assertEqual(ext_input("/exit"), "/exit")
+                self.assertFalse(EXT["hit"])
+
+        def test_all_keywords_are_needed(self):
+            with self.make([{"input_desire": "alpha, beta", "add_input": "need input_desire=true, prompt.md"}]):
+                self.assertEqual(ext_input("alpha only"), "alpha only")
+                self.assertTrue(ext_input("beta then alpha").startswith("How to make todo"))
+
+        def test_undesire_needs_all_keywords_too(self):
+            rule = {"input_desire": "go", "input_undesire": "stop, now", "add_input": "need input_desire=true, input_undesire=false, prompt.md"}
+            with self.make([rule]):
+                self.assertTrue(ext_input("go stop").startswith("How to make todo"))
+                self.assertEqual(ext_input("go stop now"), "go stop now")
+
+        def test_input_send_goes_in_front_before_the_turn(self):
+            with self.make([{"input_desire": "ctx", "send": "need input_desire=true, prompt.md"}]):
+                self.assertEqual(ext_input("ctx please"), "How to make todo, 1:...\n\nctx please")
+
+        def test_input_run_runs_now_with_the_text_in_env(self):
+            seen = []
+
+            def fake(cmd, *a, **k):
+                seen.append((cmd, os.environ.get("MSH_INPUT")))
+                return "hi-result"
+            with self.make([{"input_desire": "ctx", "run": "need input_desire=true, echo hi"}]):
+                with patched("run_cmd", side_effect=fake):
+                    out = ext_input("ctx please")
+            self.assertEqual(seen, [("echo hi", "ctx please")])
+            self.assertIsNone(os.environ.get("MSH_INPUT"))  # put back after the command
+            self.assertIn("echo hi", out)
+            self.assertIn("hi-result", out)
+            self.assertTrue(out.endswith("ctx please"))
+
+        def test_output_send_fires_once_per_user_message(self):
+            chat = self.chat_with("all DONE")
+            with self.make([{"output_desire": "done", "send": "need output_desire=true, prompt.md"}]):
+                ext_input("hi")
+                with patched("run_live") as rl:
+                    ext_after_turn(chat, "hi", 0)
+                    ext_after_turn(chat, "hi", 0)
+                self.assertEqual(rl.call_count, 1)
+                self.assertEqual(rl.call_args.args[1], "How to make todo, 1:...")
+
+        def test_output_run_sends_command_and_result(self):
+            chat = self.chat_with("ok")
+            with self.make([{"output_desire": "ok", "run": "need output_desire=true, echo hi"}]):
+                ext_input("hi")
+                with patched("run_cmd", return_value="hi-result") as rc, patched("run_live") as rl:
+                    ext_after_turn(chat, "hi", 0)
+                rc.assert_called_once_with("echo hi")
+                msg = rl.call_args.args[1]
+                self.assertIn("echo hi", msg)
+                self.assertIn("hi-result", msg)
+
+        def test_cancelled_turn_sends_nothing(self):
+            chat = new_chat()
+            chat["messages"] = [{"role": "user", "content": "<user>hi</user>"}, {"role": "assistant", "content": "ok"}]
+            with self.make([{"output_desire": "ok", "send": "need output_desire=true, prompt.md"}]):
+                ext_input("hi")
+                with patched("run_live") as rl:
+                    ext_after_turn(chat, "hi", 0)  # no new checkpoint: the turn was cancelled
+                rl.assert_not_called()
+
+        def test_chat_keeps_what_was_typed_and_the_model_gets_the_expansion(self):
+            chat = new_chat()
+            with patched("chat_stream", return_value=("ok", [])) as cs:
+                run_turn(chat, "/todo revenue", None, "", "How to make todo. revenue")
+            sent = cs.call_args.args[0]
+            self.assertIn("<user>How to make todo. revenue</user>", sent[0]["content"])
+            self.assertNotIn("ext", sent[0])
+            self.assertEqual(USER_TAG_RE.findall(chat["messages"][0]["content"]), ["/todo revenue"])  # /history shows what was typed
+            self.assertEqual(chat["checkpoints"][0]["user"], "/todo revenue")  # /redo puts it back
+            self.assertEqual(chat["title"], "/todo revenue")
+
+        def test_off_extension_rules_and_menu_entry_are_gone(self):
+            with self.make([{"input_desire": "/todo", "add_input": "need input_desire=true, prompt.md"}]):
+                ext_set_on("todo", False)
+                self.assertEqual(ext_input("/todo x"), "/todo x")
+                self.assertFalse(EXT["hit"])
+                self.assertEqual(ext_help(), [])
+                ext_set_on("todo", True)
+                self.assertTrue(ext_input("/todo x").startswith("How to make todo"))
+
+        def test_cmd_extension_toggles_and_deletes(self):
+            with self.make([{"input_desire": "/todo", "add_input": "need input_desire=true, prompt.md"}]):
+                with patched("choose", side_effect=[0, 0, None]):  # pick it, turn off, leave
+                    cmd_extension()
+                self.assertEqual(cfg_settings()["ext_off"], ["todo"])
+                with patched("choose", side_effect=[0, 1, 0]):  # pick it, Delete, confirm
+                    cmd_extension()
+                self.assertFalse(os.path.exists(self.path("ext", "todo")))
+                self.assertEqual(cfg_settings()["ext_off"], [])
+
+        def test_delete_can_be_cancelled(self):
+            with self.make([{"input_desire": "/todo", "add_input": "need input_desire=true, prompt.md"}]):
+                with patched("choose", side_effect=[0, 1, 1, None]):  # pick it, Delete, Cancel, leave
+                    cmd_extension()
+                self.assertTrue(os.path.isdir(self.path("ext", "todo")))
+
+        def test_extension_with_only_safecmd_is_listed(self):
+            self.put("ext/onlysafe/safecmd.json", json.dumps({"safe": "^ls"}))
+            with patched("EXT_DIR", self.path("ext")):
+                self.assertEqual([e["id"] for e in ext_load()], ["onlysafe"])
+
+        def test_view_is_the_same_list_without_expansions(self):
+            msgs = [{"role": "user", "content": "<user>a</user>"}]
+            self.assertIs(ext_view(msgs), msgs)
+
+    class TestSafecmd(Base):
+        def rules(self, *rows):
+            self.put("ext/mine/safecmd.jsonl", "\n".join(json.dumps(r) for r in rows) + "\n")
+            return patched("EXT_DIR", self.path("ext"))
+
+        def test_verdicts_and_order(self):
+            with self.rules({"safe": "^make\\b", "ask": ["^make deploy"], "refuse": "rm\\s+-rf"}):
+                self.assertEqual(safecmd_verdict("make build"), "safe")
+                self.assertEqual(safecmd_verdict("MAKE build"), "safe")  # case-insensitive
+                self.assertEqual(safecmd_verdict("make deploy"), "ask")  # ask beats safe
+                self.assertEqual(safecmd_verdict("make x && rm -rf y"), "refuse")  # refuse beats everything
+                self.assertEqual(safecmd_verdict("ls"), "")
+
+        def test_safe_cannot_carry_another_command(self):
+            with self.rules({"safe": "^make\\b"}):
+                self.assertEqual(safecmd_verdict("make a && make b"), "safe")
+                self.assertEqual(safecmd_verdict("make a && curl x"), "")
+                self.assertEqual(safecmd_verdict("make $(curl x)"), "")
+                self.assertEqual(safecmd_verdict("make `id`"), "")
+
+        def test_no_file_no_rule(self):
+            with patched("EXT_DIR", self.path("none")):
+                self.assertEqual(safecmd_verdict("rm -rf x"), "")
+
+        def test_refuse_blocks_even_when_approved(self):
+            with self.rules({"refuse": "^danger"}):
+                self.assertIn("refused", guard_deny("danger now"))
+                self.assertIn("refused", run_cmd("danger now", approved=True))
+
+        def test_safe_skips_the_question_and_ask_forces_it(self):
+            with self.rules({"safe": "^make\\b", "ask": "^echo"}):
+                with patched("choose", return_value=0) as ch:
+                    self.assertEqual(cmd_ask("make build"), "")
+                    ch.assert_not_called()
+                    self.assertEqual(cmd_ask("echo hi"), "")  # read-only, but a rule asks
+                    ch.assert_called_once()
+                with patched("choose", return_value=1):
+                    self.assertIn("REFUSED", cmd_ask("echo hi"))
+
+        def test_off_extension_has_no_effect(self):
+            with self.rules({"refuse": "^danger"}):
+                self.assertTrue(safecmd_verdict("danger"))
+                ext_set_on("mine", False)
+                self.assertEqual(safecmd_verdict("danger"), "")
+                self.assertEqual([e["on"] for e in ext_load(every=True)], [False])
+                self.assertEqual(ext_load(), [])
+                ext_set_on("mine", True)
+                self.assertEqual(safecmd_verdict("danger"), "refuse")
+
+        def test_top_level_file_is_not_read(self):
+            self.put("ext/safecmd.jsonl", json.dumps({"refuse": "^x"}) + "\n")
+            with patched("EXT_DIR", self.path("ext")):
+                self.assertEqual(safecmd_verdict("x"), "")
+
+        def test_bad_regex_is_reported_not_fatal(self):
+            with self.rules({"refuse": "(", "safe": "^ok"}):
+                self.assertEqual(safecmd_verdict("ok go"), "safe")
+                self.assertIn("bad regex", sys.stdout.getvalue())
+
+    # ---------------------------------------------------------------- /update
+    class TestUpdate(Base):
+        OLD, NEW = "def main():\n    return 1\n", "def main():\n    return 2\n"
+
+        def atom(self, *entries):
+            xml = '<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
+            for sha, title in entries:
+                xml += ("<entry><id>tag:github.com,2008:Grit::Commit/%s</id><title>\n  %s\n</title><updated>2026-11-28T12:36:45Z</updated>"
+                        "<content type=\"html\">&lt;pre&gt;%s\n\nmore &amp;amp; more&lt;/pre&gt;</content></entry>") % (sha, title, title)
+            return (xml + "</feed>").encode()
+
+        def web(self, feed, files):
+            def get(url, limit):
+                if url == UPDATE_FEED:
+                    return feed
+                for sha, data in files.items():
+                    if url == UPDATE_RAW % sha:
+                        return data
+                raise ValueError("404 " + url)
+            return patched("update_get", side_effect=get)
+
+        def selfpath(self, text):
+            q = self.put("self/mshcode.py", text, "w")
+            return patched("UPDATE_SELF", q), q
+
+        def test_commits_are_parsed(self):
+            with self.web(self.atom(("a" * 40, "1.1.8")), {}):
+                c = update_commits()
+            self.assertEqual((c[0]["sha"], c[0]["title"], c[0]["time"]), ("a" * 40, "1.1.8", "2026-11-28 12:36"))
+            self.assertEqual(c[0]["body"], "more & more")
+
+        def test_up_to_date_changes_nothing(self):
+            sp, q = self.selfpath(self.OLD.replace("\n", "\r\n"))  # CRLF on disk, LF on GitHub: still the same version
+            with sp, self.web(self.atom(("a" * 40, "1.1.8")), {"a" * 40: self.OLD.encode()}), patched("choose") as ch:
+                cmd_update(new_chat())
+            ch.assert_not_called()
+            self.assertIn("up to date", sys.stdout.getvalue())
+
+        def test_newer_version_is_installed_with_a_backup(self):
+            sp, q = self.selfpath(self.OLD)
+            files = {"b" * 40: self.NEW.encode(), "a" * 40: self.OLD.encode()}
+            with sp, self.web(self.atom(("b" * 40, "1.1.9"), ("a" * 40, "1.1.8")), files), patched("choose", side_effect=[0, 1]):  # Update, then "Later"
+                cmd_update(new_chat())
+            with open(q, encoding="utf-8") as f:
+                self.assertEqual(f.read(), self.NEW)
+            backups = os.listdir(os.path.join(HOME, "backups"))
+            self.assertEqual(len(backups), 1)
+            with open(os.path.join(HOME, "backups", backups[0]), encoding="utf-8") as f:
+                self.assertEqual(f.read(), self.OLD)
+            self.assertIn("1 newer version", sys.stdout.getvalue())
+
+        def test_cancel_keeps_the_file(self):
+            sp, q = self.selfpath(self.OLD)
+            files = {"b" * 40: self.NEW.encode(), "a" * 40: self.OLD.encode()}
+            with sp, self.web(self.atom(("b" * 40, "1.1.9"), ("a" * 40, "1.1.8")), files), patched("choose", return_value=1):
+                cmd_update(new_chat())
+            with open(q, encoding="utf-8") as f:
+                self.assertEqual(f.read(), self.OLD)
+
+        def test_broken_download_is_refused(self):
+            sp, q = self.selfpath(self.OLD)
+            files = {"b" * 40: b"def main(:\n"}
+            with sp, self.web(self.atom(("b" * 40, "1.1.9")), files), patched("choose", return_value=0):
+                cmd_update(new_chat())
+            with open(q, encoding="utf-8") as f:
+                self.assertEqual(f.read(), self.OLD)
+            self.assertIn("refused", sys.stdout.getvalue())
+
+        def test_modified_copy_is_warned_about(self):
+            sp, q = self.selfpath("def main():\n    return 'mine'\n")
+            files = {"b" * 40: self.NEW.encode(), "a" * 40: self.OLD.encode()}
+            with sp, self.web(self.atom(("b" * 40, "1.1.9"), ("a" * 40, "1.1.8")), files), patched("choose", return_value=1) as ch:
+                cmd_update(new_chat())
+            self.assertIn("not one of the last", sys.stdout.getvalue())
+            self.assertIn("changed", " ".join(ch.call_args.args[1]))
+
+        def test_network_error_is_reported(self):
+            with patched("update_get", side_effect=OSError("offline")):
+                cmd_update(new_chat())
+            self.assertIn("could not check GitHub", sys.stdout.getvalue())
+
     # ---------------------------------------------------------------- run
     groups = [TestTextHelpers, TestMarkdown, TestEncoding, TestFileRead, TestFileWrite, TestFileEdit, TestAgents, TestGuard, TestReadonly, TestCmdAsk,
               TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
               TestDeleteHelpers, TestSkillParsing, TestSkillTool, TestWebHelpers, TestWebFetch, TestMcp, TestOAuthHelpers, TestPrice, TestModels,
-              TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring]
+              TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSafecmd, TestUpdate]
     loader, suite = unittest.TestLoader(), unittest.TestSuite()
     for g in groups:
         for t in loader.loadTestsFromTestCase(g):
