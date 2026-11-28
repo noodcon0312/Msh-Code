@@ -5460,6 +5460,32 @@ def strip_tool(text):
 
 
 # ------------------------------------------------------------------ chats stored on disk
+def replace_retry(tmp, dst):
+    """os.replace that waits a moment when Windows says the target is busy (virus scanner, indexer)."""
+    for k in range(5):
+        try:
+            return os.replace(tmp, dst)
+        except PermissionError:
+            if k == 4:
+                raise
+            time.sleep(0.05 * (k + 1))
+
+
+def write_json_atomic(path, data):
+    """Write <path>.tmp and swap it in, so a crash or power cut leaves the old file whole instead of half of the new one."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        replace_retry(tmp, path)
+    except (OSError, TypeError, ValueError):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def new_chat():
     return {"id": datetime.now().strftime("%Y%m%d-%H%M%S"), "title": "(new)", "created": time.time(),
             "updated": time.time(), "cwd": STATE.cwd, "messages": [], "checkpoints": []}
@@ -5472,8 +5498,7 @@ def save_chat(c):
     if t is not None and t.is_alive():
         t.join(3)
     c["updated"], c["cwd"] = time.time(), STATE.cwd
-    with open(os.path.join(CHAT_DIR, c["id"] + ".json"), "w", encoding="utf-8") as f:
-        json.dump(c, f, ensure_ascii=False)
+    write_json_atomic(os.path.join(CHAT_DIR, c["id"] + ".json"), c)
     if CFG.get("current_chat") != c["id"]:  # do not rewrite config.json every step (it bumped its mtime and broke file edit)
         CFG["current_chat"] = c["id"]
         save_cfg()
@@ -5506,6 +5531,8 @@ def snapshot(cwd):
         why = "git is not installed"
     elif os.path.abspath(cwd) in (os.path.expanduser("~"), os.path.abspath(os.sep)):
         why = "directory too broad (home or root)"
+    elif _overlaps(cwd, SHADOW_DIR):
+        why = "directory contains MshCode's own checkpoint data"  # it would snapshot its own snapshots, a bit bigger every turn
     else:
         try:
             gd, _ = git(cwd, "--version")
@@ -5516,6 +5543,10 @@ def snapshot(cwd):
             git(cwd, "commit", "-q", "--allow-empty", "--no-verify", "-m", "snap")
             r = git(cwd, "rev-parse", "HEAD")[1]
             if r.returncode == 0:
+                try:
+                    os.utime(gd)  # "last used": purge_old_shadow looks at this
+                except OSError:
+                    dbg()
                 return r.stdout.strip()
             why = "git error"
         except PROC_ERR as e:
@@ -5573,6 +5604,15 @@ def _overlaps(a, b):
     if a == b:
         return True
     return a.startswith(b.rstrip(os.sep) + os.sep) or b.startswith(a.rstrip(os.sep) + os.sep)
+
+
+def _inside(path, root):
+    """True only if path lies strictly inside root: not root itself, and not a neighbour whose name merely starts the same."""
+    try:
+        a, b = (os.path.normcase(os.path.realpath(x)) for x in (path, root))
+    except (OSError, ValueError):
+        return False
+    return a != b and a.startswith(b.rstrip(os.sep) + os.sep)
 
 
 class Journal:
@@ -5688,8 +5728,39 @@ def restore_journal(jdir):
 
 
 def drop_journal(jdir):
-    if jdir and os.path.abspath(jdir).startswith(os.path.abspath(UNDO_DIR)):
+    if jdir and _inside(jdir, UNDO_DIR):
         shutil.rmtree(jdir, ignore_errors=True)
+
+
+SHADOW_NAME = re.compile(r"^[0-9a-f]{12}$")  # how git() names a repo: sha1 of the folder, first 12 characters
+
+
+def _rm_readonly(func, path, _exc):
+    os.chmod(path, 0o700)
+    func(path)
+
+
+def rmtree_force(path):
+    """rmtree that also removes read-only files: git writes its objects read-only, which stops a plain rmtree on Windows."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_rm_readonly)
+    else:
+        shutil.rmtree(path, onerror=_rm_readonly)
+
+
+def purge_old_shadow(days=60):
+    """Remove shadow repos of folders that were not snapshotted for `days` days. /redo of a turn that old then rolls back the chat only."""
+    try:
+        names = os.listdir(SHADOW_DIR)
+    except OSError:
+        return
+    for n in names:
+        d = os.path.join(SHADOW_DIR, n)
+        try:
+            if SHADOW_NAME.match(n) and os.path.isdir(d) and not os.path.islink(d) and time.time() - os.path.getmtime(d) > days * 86400:
+                rmtree_force(d)
+        except OSError:
+            dbg()
 
 
 def purge_old_journals(days=14):
@@ -7805,7 +7876,9 @@ def cmd_redo(chat):
             d = native_path(cp["cwd"])
             if not d or not os.path.isdir(d):
                 raise RuntimeError("folder not found on this computer: %s" % cp["cwd"])
-            git(d, "reset", "-q", "--hard", cp["commit"])
+            r = git(d, "reset", "-q", "--hard", cp["commit"])[1]
+            if r.returncode != 0:  # e.g. the checkpoint was purged; `clean` below would then compare with a different snapshot
+                raise RuntimeError("no checkpoint for it any more (%s)" % (r.stderr.strip()[:120] or "git error"))
             git(d, "clean", "-fdq")
             STATE.cwd = d
             say_ok("rolled back the chat and files in %s" % d)
@@ -9020,6 +9093,7 @@ def main():
     setup_readline()
     atexit.register(lambda: (kill_all_jobs(), mcp_reset()))
     purge_old_journals()
+    purge_old_shadow()
     sweep_bats()
     or_refresh_async()
     chat = load_chat(CFG.get("current_chat") or "") or new_chat()
@@ -10601,6 +10675,39 @@ def run_tests(argv):
             self.assertLess(ids.index("ls-new"), ids.index("ls-old"))
             self.assertNotIn("ls-bad", ids)
 
+        def test_save_chat_keeps_the_old_file_when_the_write_dies(self):
+            c = new_chat()
+            c["id"] = "at-1"
+            c["messages"].append({"role": "user", "content": "first"})
+            save_chat(c)
+            c["messages"].append({"role": "assistant", "content": "second"})
+
+            def dying(obj, f, **kw):
+                f.write('{"id": "at-1", "mess')
+                raise OSError("power cut")
+            with mock.patch.object(json, "dump", dying):
+                with self.assertRaises(OSError):
+                    save_chat(c)
+            self.assertEqual(len(load_chat("at-1")["messages"]), 1)  # the old file, whole
+            self.assertEqual([f for f in os.listdir(CHAT_DIR) if f.endswith(".tmp")], [])
+
+        def test_save_chat_waits_when_the_target_is_busy(self):
+            c = new_chat()
+            c["id"] = "at-2"
+            c["messages"].append({"role": "user", "content": "x"})
+            CFG["current_chat"] = "at-2"  # so save_cfg, which also replaces a file, is not called
+            real, calls = os.replace, []
+
+            def busy(a, b):
+                calls.append(1)
+                if len(calls) < 3:
+                    raise PermissionError("in use")
+                return real(a, b)
+            with mock.patch.object(os, "replace", busy):
+                save_chat(c)
+            self.assertEqual(len(calls), 3)
+            self.assertIsNotNone(load_chat("at-2"))
+
     # ---------------------------------------------------------------- /redo journal
     class TestJournal(Base):
         def test_restore_modified_file(self):
@@ -10729,6 +10836,34 @@ def run_tests(argv):
             self.assertTrue(os.path.exists(new))
             shutil.rmtree(new)
 
+        def test_drop_journal_is_strict_about_the_undo_folder(self):
+            sib, other = UNDO_DIR + "-sibling", os.path.join(UNDO_DIR, "other-journal")
+            os.makedirs(sib)
+            os.makedirs(other, exist_ok=True)
+            drop_journal(sib)  # a neighbour whose name only starts the same
+            drop_journal(UNDO_DIR)  # the store itself
+            self.assertTrue(os.path.exists(sib))
+            self.assertTrue(os.path.exists(other))
+            shutil.rmtree(sib)
+            shutil.rmtree(other)
+
+        def test_purge_old_shadow_repos(self):
+            old, new, other = (os.path.join(SHADOW_DIR, n) for n in ("a1b2c3d4e5f6", "0123456789ab", "not-a-repo"))
+            for d in (old, new, other):
+                os.makedirs(os.path.join(d, "objects"))
+            ro = os.path.join(old, "objects", "pack.idx")
+            with open(ro, "w") as f:
+                f.write("x")
+            os.chmod(ro, 0o444)  # git writes its objects read-only
+            for d in (old, other):
+                os.utime(d, (1000, 1000))
+            purge_old_shadow(60)
+            self.assertFalse(os.path.exists(old))
+            self.assertTrue(os.path.exists(new))
+            self.assertTrue(os.path.exists(other))  # not named like a shadow repo: left alone
+            shutil.rmtree(new)
+            shutil.rmtree(other)
+
     # ---------------------------------------------------------------- shadow git snapshots
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     class TestSnapshot(Base):
@@ -10739,6 +10874,38 @@ def run_tests(argv):
             except (OSError, ValueError, subprocess.SubprocessError):
                 self.fail("snapshot raised")
             self.assertFalse(os.path.exists(self.path(".git")))  # the shadow repo lives in ~/.mshcode/shadow, not in the project
+
+        def test_snapshot_refuses_the_data_folder_and_its_parents(self):
+            STATE.snap_warned = True
+            before = sorted(os.listdir(SHADOW_DIR))
+            for d in (HOME, os.path.dirname(HOME)):
+                self.assertIsNone(snapshot(d))
+            self.assertEqual(sorted(os.listdir(SHADOW_DIR)), before)  # no repo was made for them
+
+        def test_snapshot_works_below_the_data_folder_and_marks_use(self):
+            d = os.path.join(HOME, "snap-below")
+            os.makedirs(d)
+            with open(os.path.join(d, "f.txt"), "w") as f:
+                f.write("x")
+            self.assertTrue(snapshot(d))
+            gd = git(d, "--version")[0]
+            os.utime(gd, (1000, 1000))
+            self.assertTrue(snapshot(d))
+            self.assertGreater(os.path.getmtime(gd), 10 ** 9)  # marked as used again
+            rmtree_force(gd)
+            shutil.rmtree(d)
+
+        def test_redo_with_a_missing_checkpoint_deletes_nothing(self):
+            self.put("keep.txt", "a")
+            self.assertTrue(snapshot(self.tmp))
+            self.put("new.txt", "made after the snapshot")
+            c = new_chat()
+            c["messages"] = [{"role": "user", "content": "x"}]
+            c["checkpoints"] = [{"len": 0, "memory": CFG.get("memory"), "skills": CFG.get("skills"), "commit": "0" * 40, "cwd": self.tmp, "journal": None, "user": "x"}]
+            cmd_redo(c)
+            self.assertTrue(os.path.exists(self.path("new.txt")))  # `git clean` must not run against a different snapshot
+            self.assertIn("files failed", sys.stdout.getvalue())
+            rmtree_force(git(self.tmp, "--version")[0])
 
     # ---------------------------------------------------------------- delete / trash helpers
     class TestDeleteHelpers(Base):
