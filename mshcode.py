@@ -40,7 +40,10 @@ FETCH_ERR = NET_ERR + SHAPE_ERR                                   # a request wh
 # ------------------------------------------------------------------ paths, constants
 if sys.argv[1:2] == ["test"]:  # `python mshcode.py test`: always a throw-away data folder, so the real ~/.mshcode is never touched
     os.environ["MSH_HOME"] = tempfile.mkdtemp(prefix="mshtest-")
-HOME = os.environ.get("MSH_HOME") or os.path.join(os.path.expanduser("~"), ".mshcode")
+INCOGNITO = bool(os.environ.get("MSH_INCOGNITO_HOME"))  # set by /incognito: this run uses a throw-away data folder, see cmd_incognito
+REAL_HOME = os.environ.get("MSH_HOME") or os.path.join(os.path.expanduser("~"), ".mshcode")  # the normal data folder, also while incognito
+HOME = os.environ.get("MSH_INCOGNITO_HOME") or REAL_HOME
+TEMP_PATH = os.path.join(REAL_HOME, "temp.json")  # {"always": true}: /incognito always
 CFG_PATH, CHAT_DIR = os.path.join(HOME, "config.json"), os.path.join(HOME, "chats")
 SHADOW_DIR, IMG_DIR, UNDO_DIR = (os.path.join(HOME, d) for d in ("shadow", "images", "undo"))
 HIST_PATH = os.path.join(HOME, "history")
@@ -292,6 +295,7 @@ class State:
     images = []                    # images attached to the next message
     prefill = ""
     snap_warned = False
+    preview_shown = False  # incognito: the two start lines were printed
     perm = "default"               # permission mode: ro | default | all (Shift+Tab cycles; not saved between runs)
     show_think = None              # None = follow settings; shortcut toggles temporarily within the session
 
@@ -1339,7 +1343,7 @@ class Printer:
         if not show_think():
             if not self.hid:
                 self.hid = True
-                w(DIM + ITAL + "… thinking (hidden)" + R + "\n")
+                w(DIM + ITAL + ("… thinking" if INCOGNITO else "… thinking (hidden)") + R + "\n")
             return
         self.hid = False
         self.thinking = True
@@ -4032,12 +4036,15 @@ def skill_pack(chat, fresh=False):
         return None
     pk = SKILL_PACK.get(cid)
     if pk is None:
+        if INCOGNITO:
+            p("loading skills...", DIM)
         pk = build_skill_pack(win)
         if pk:
             SKILL_PACK[cid] = pk
-            p("%s preloaded %d skills into the system prompt (~%.1fk tokens, %d%% of the window)%s" % (
-                DOT, len(pk["loaded"]), pk["tokens"] / 1000, 100 * pk["tokens"] // win,
-                "; %d skills left to read with the skill tool" % len(pk["left"]) if pk["left"] else ""), DIM)
+            if not INCOGNITO:
+                p("%s preloaded %d skills into the system prompt (~%.1fk tokens, %d%% of the window)%s" % (
+                    DOT, len(pk["loaded"]), pk["tokens"] / 1000, 100 * pk["tokens"] // win,
+                    "; %d skills left to read with the skill tool" % len(pk["left"]) if pk["left"] else ""), DIM)
     return pk
 
 
@@ -4522,7 +4529,8 @@ def market_load(keys, refresh=False):
                 shutil.rmtree(d, ignore_errors=True)
                 os.makedirs(d)
             try:
-                p("  loading %s ..." % m["label"], DIM)
+                if not INCOGNITO:
+                    p("  loading %s ..." % m["label"], DIM)
                 if m["kind"] == "hf":
                     fetch_hf(m, dest)
                 else:
@@ -5775,6 +5783,10 @@ def git(cwd, *args):
 
 def snapshot(cwd):
     why = None
+    if INCOGNITO and not STATE.preview_shown:  # incognito shows these instead of the usual notes, so a slow start is not silent
+        STATE.preview_shown = True
+        p("you are in preview mode", DIM)
+        p("enabling sandbox...", DIM)
     if not shutil.which("git"):
         why = "git is not installed"
     elif os.path.abspath(cwd) in (os.path.expanduser("~"), os.path.abspath(os.sep)):
@@ -5801,7 +5813,8 @@ def snapshot(cwd):
             why = "could not snapshot (%s)" % e
     if not STATE.snap_warned:
         STATE.snap_warned = True
-        p("note: %s, /redo only rolls back the chat, not files" % why, DIM)
+        if not INCOGNITO:
+            p("note: %s, /redo only rolls back the chat, not files" % why, DIM)
     return None
 
 
@@ -9557,6 +9570,92 @@ def cmd_login(arg=""):
 _START = ([sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:], os.getcwd())
 
 
+INCOGNITO_KEEP = ("config.json", "oauth.json", "AGENTS.md", "skills", "extension", "vendor", "cmdok")  # settings only: models, keys, rules. Never chats or history
+
+
+def incognito_always():
+    try:
+        with open(TEMP_PATH, encoding="utf-8") as f:
+            return bool(json.load(f).get("always"))
+    except LOAD_ERR:
+        return False
+
+
+def incognito_launch():
+    """Restart MshCode in a throw-away data folder (only settings are copied, see INCOGNITO_KEEP)."""
+    tmp = tempfile.mkdtemp(prefix="mshincog-")
+    for name in INCOGNITO_KEEP:
+        src = os.path.join(HOME, name)
+        try:
+            if os.path.isdir(src):
+                shutil.copytree(src, os.path.join(tmp, name))
+            elif os.path.isfile(src):
+                shutil.copy2(src, os.path.join(tmp, name))
+        except (OSError, shutil.Error):
+            dbg()
+    try:  # the copy starts with no open chat
+        cp = os.path.join(tmp, "config.json")
+        with open(cp, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["current_chat"] = None
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.chmod(cp, 0o600)
+    except LOAD_ERR:
+        dbg()
+    os.environ["MSH_INCOGNITO_HOME"] = tmp
+    os.environ.pop("MSH_NO_INCOGNITO", None)
+    restart_now()
+
+
+def restart_now(env_off=False):
+    argv, cwd = _START
+    try:
+        os.chdir(cwd)
+    except OSError:
+        dbg()
+    if env_off:
+        os.environ.pop("MSH_INCOGNITO_HOME", None)
+        os.environ["MSH_NO_INCOGNITO"] = "1"  # this run stays normal even when /incognito always is on
+    atexit._run_exitfuncs()
+    if os.name == "nt":
+        raise SystemExit(subprocess.call(argv))
+    os.execv(argv[0], argv)
+
+
+def cmd_incognito(chat, arg=""):
+    """/incognito: restart in incognito (same current model, new chat, nothing saved, no warnings, think hidden).
+    /incognito always | always off: every start is incognito (flag in temp.json). /incognito exit: back to normal mode."""
+    a = arg.strip().lower()
+    if a in ("always", "always on"):
+        write_json_atomic(TEMP_PATH, {"always": True})
+        p("incognito will start every time (/incognito always off to stop).", OK)
+        return
+    if a == "always off":
+        try:
+            os.remove(TEMP_PATH)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            dbg()
+        p("incognito is no longer automatic.", OK)
+        return
+    if a == "exit":
+        if not INCOGNITO:
+            p("not in incognito.", DIM)
+            return
+        p("%s leaving incognito ..." % DOT, DIM)
+        restart_now(env_off=True)
+    if a:
+        say_fail("usage: /incognito | /incognito always | /incognito always off | /incognito exit")
+        return
+    if INCOGNITO:
+        p("already in incognito. /incognito exit to leave it.", DIM)
+        return
+    save_chat(chat)  # the chat you were in is kept in the normal folder
+    incognito_launch()
+
+
 def cmd_reload(chat):
     """Restart MshCode in this terminal: the same chat comes back, and a changed file or config is picked up."""
     save_chat(chat)
@@ -9568,7 +9667,10 @@ def cmd_reload(chat):
         dbg()
     if os.name == "nt":  # no real exec on Windows: run the new copy and exit with its code (it keeps this console)
         raise SystemExit(subprocess.call(argv))
+    if INCOGNITO:
+        os.environ["MSH_INCOGNITO_KEEP"] = "1"  # the throw-away folder must survive the restart; the next run clears the mark
     atexit._run_exitfuncs()
+    os.environ.pop("MSH_INCOGNITO_KEEP", None)
     os.execv(argv[0], argv)
 
 
@@ -9691,7 +9793,7 @@ HELP = [("/connect", "models by hand: add, edit, delete (base url, key, effort..
         ("/model", "models available to your signed-in accounts: pick one to use"), ("/logout", "sign out of one account"),
         ("/fastai", "Fast AI, the quick helper model: on/off, choose its model"),
         ("/sub", "Sub-Agents: new (add a model), model (descriptions), session (this chat's), on/off (the sub tool)"),
-        ("/reload", "restart MshCode (same chat; picks up code and config changes)"), ("/update", "check GitHub for a newer MshCode and install it (your file is backed up first)"), ("/skill", "skills: edit by hand, or add/find/list/remove/update (skills.sh, GitHub)"),
+        ("/reload", "restart MshCode (same chat; picks up code and config changes)"), ("/incognito", "restart in incognito: new chat, current model, nothing saved (/incognito exit to leave; always | always off)"), ("/update", "check GitHub for a newer MshCode and install it (your file is backed up first)"), ("/skill", "skills: edit by hand, or add/find/list/remove/update (skills.sh, GitHub)"),
         ("/market", "browse and install curated skills (MSH Awesome Skills, Anthropic plugins); /market <keyword>"),
         ("/history", "show the chat again, including the compacted part (/history all, /history 50)"),
         ("/memory", "add, edit, delete memory"), ("/mcp", "MCP servers: edit by hand, or login/logout/status (OAuth)"), ("/compact", "compact the chat into a summary"),
@@ -9928,8 +10030,13 @@ def banner(chat):
     subs = sub_models()
     has_model = bool(m.get("model"))
     model = (m.get("model") or "no model: type /login") + (" · sub: " + ", ".join(subs) if subs else "")
+    if INCOGNITO:
+        model = "Model"
     p("%s %s  %s" % (ACC + DOT + R, BOLD + "MshCode" + R, (DIM if has_model else ERR) + clip(model, max(10, room - 10)) + R))
     p("  %s · %s" % (short_path(STATE.cwd), clip(chat["title"], max(10, room - vis_width(short_path(STATE.cwd)) - 3))), DIM)
+    if INCOGNITO:
+        p("  / commands · Ctrl+J new line · Shift+Tab mode · Esc×2 stop", DIM)
+        return
     kind, text = safety_line()
     sym, col = {"ok": (TICK, OK), "warn": (WARN_SYM, WARN), "err": (WARN_SYM, ERR), "info": (DOT, ACC)}[kind]
     p("  %s %s" % (sym, clip(text, room - 2)), col)
@@ -10899,23 +11006,27 @@ def clear_screen():
 
 
 def main():
+    if not INCOGNITO and not os.environ.get("MSH_NO_INCOGNITO") and incognito_always():
+        incognito_launch()  # /incognito always: every start is incognito
     win_console_utf8()
     migrate_sub()
-    STATE.show_think = bool(cfg_settings().get("show_think", True))
+    STATE.show_think = bool(cfg_settings().get("show_think", True)) and not INCOGNITO  # incognito hides think
     setup_readline()
     atexit.register(lambda: (subs_release(), kill_all_jobs(), mcp_reset()))
+    if INCOGNITO:
+        atexit.register(lambda: None if os.environ.get("MSH_INCOGNITO_KEEP") else shutil.rmtree(HOME, ignore_errors=True))  # registered after the line above, so it runs after it: nothing is left behind
     atexit.register(SHUTDOWN.set)  # runs first: AI threads still working must not clear their "unfinished" mark while MshCode closes
     purge_old_journals()
     purge_old_shadow()
     sweep_bats()
     or_refresh_async()
-    chat = load_chat(CFG.get("current_chat") or "") or new_chat()
+    chat = new_chat() if INCOGNITO else load_chat(CFG.get("current_chat") or "") or new_chat()
     d = native_path(chat.get("cwd"))
     if d and os.path.isdir(d) and chat["messages"]:
         STATE.cwd = d
-    RESUME["ids"] = unfinished_chats()
+    RESUME["ids"] = [] if INCOGNITO else unfinished_chats()
     notes = []  # lines shown under the banner: (ok | warn | err, text). The download question comes first, because clear_screen would wipe it
-    if os.name == "nt" and _mshbox() is None and not _MSHBOX_BAD and STATE.perm != "all":  # no mshbox yet: ask on every start until it is installed
+    if os.name == "nt" and not INCOGNITO and _mshbox() is None and not _MSHBOX_BAD and STATE.perm != "all":  # no mshbox yet: ask on every start until it is installed
         if confirm("Download mshbox (Windows sandbox)?", [
                 "from: " + MSHBOX_URL, "pinned commit " + MSHBOX_COMMIT[:12] + ", SHA256 " + MSHBOX_SHA256[:16] + "... (checked before saving, and before every load)",
                 "saved to: " + mshbox_file(), "yes = download it AND turn the sandbox on (settings.sandbox_win); no = keep running commands without a sandbox"]):
@@ -10932,7 +11043,7 @@ def main():
     if RESUME["ids"]:
         n = len(RESUME["ids"])
         notes.append(("warn", "%d chat%s cut off when MshCode closed last time: type /continue all to resume %s" % (n, "" if n == 1 else "s", "it" if n == 1 else "them")))
-    show_notes(notes + startup_warnings())
+    show_notes([] if INCOGNITO else notes + startup_warnings())
     cmdok_sweep()
     subs_sweep()
     if chat["messages"]:
@@ -10985,6 +11096,8 @@ def main():
                 cmd_logout(arg)
             elif cmd == "/reload":
                 cmd_reload(chat)
+            elif cmd == "/incognito":
+                cmd_incognito(chat, arg)
             elif cmd == "/update":
                 cmd_update(chat)
             elif cmd == "/skill" and arg.split(" ", 1)[0].lower() in ("add", "find", "search", "list", "ls", "remove", "rm", "update"):
