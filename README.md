@@ -5,6 +5,8 @@
 
 Msh Code is an agentic coding tool that runs in your terminal. Just a single Python file, standard library only.
 
+<img width="900" height="548" alt="demo-mshcode" src="https://github.com/user-attachments/assets/e1ead27b-c9f7-4f4f-9f07-4ea2cc67662f" />
+
 ## Get started
 
 **Windows**
