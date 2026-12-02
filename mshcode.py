@@ -2122,8 +2122,8 @@ def sweep_bats():
 # Fail closed: when enabled, a sandbox that cannot start means the command does not run. Commands approved through the request tool run outside it.
 # A copy of mshbox.py next to mshcode.py wins (your own copy). Otherwise the pinned release is used: downloaded once, with your confirmation, from one
 # fixed commit and verified against the SHA256 below before it is saved AND before every load. Bump both constants together to upgrade.
-MSHBOX_COMMIT = "d4609ff2fc7a8caf9b1521c1b97b5620ea1a5b88"
-MSHBOX_SHA256 = "e6dbfc3be38fae9ccfbb33fcf1eab6581d4f676f73bee83b8bd313d2fbe787fe"
+MSHBOX_COMMIT = "71c3c1bc8b33d73917d7aee3a017421d8851e16e"
+MSHBOX_SHA256 = "ad36bf6e1f36bc58dbf0075ebabdd16ab40d7d84ec0aba24f68acb573d60418c"
 MSHBOX_URL = "https://raw.githubusercontent.com/mondk32/mshbox/%s/mshbox.py" % MSHBOX_COMMIT
 _MSHBOX = []
 _MSHBOX_BAD = []  # set when the downloaded copy exists but fails the SHA256 check
@@ -2224,6 +2224,25 @@ def win_box_ro(mb, root):
     return out[:12]
 
 
+_BOX_SEEN = set()
+
+
+def box_notes(proc):
+    """Text for the end of a sandboxed command's output: setup warnings (each shown once per session) and files the command changed that run code later
+    (git hooks, .git/config, ...): mshbox cannot stop those writes (AppContainer has no DENY), it can only report them."""
+    if not getattr(proc, "msh_box", False):
+        return ""
+    out = []
+    for w in list(getattr(proc, "warnings", None) or [])[:10]:
+        if w not in _BOX_SEEN:
+            _BOX_SEEN.add(w)
+            out.append("[sandbox note: %s]" % w)
+    tam = list(getattr(proc, "tampered", None) or [])
+    if tam:
+        out.append("[sandbox WARNING: this command changed files that run code later, outside the sandbox - check them before using git or your editor here: %s]" % "; ".join(tam[:10]))
+    return "\n".join(out)
+
+
 def win_box_popen(cmd, cwd, script, extra_env):
     mb = _mshbox()
     if mb is None:
@@ -2241,8 +2260,16 @@ def win_box_popen(cmd, cwd, script, extra_env):
         text = script or cmd
         argv = [comspec, "/d", "/s", "/c", text]
         raw = '"%s" /d /s /c "%s"' % (comspec, text)  # raw: cmd parses this itself, C-style escaping would break it
+    fast, ro_opt = getattr(mb, "API_VERSION", 1) >= 2, None  # API 2: one shared container + best-effort tool folders (much faster, see mshbox README)
+    if fast:
+        try:
+            ro_opt = mb.suggest_ro(os.environ.get("PATH", ""), list(cfg_settings().get("sandbox_ro") or []), root, os.path.expanduser("~"), mb.system_dirs(os.environ))
+        except (OSError, ValueError, TypeError, AttributeError):
+            dbg()
+            fast = False
     try:
-        proc = mb.launch(argv, cwd, rw=[root], ro=win_box_ro(mb, root), net=bool(cfg_settings().get("sandbox_net", True)), env=extra_env, merge_stderr=True, cmdline=raw)
+        proc = mb.launch(argv, cwd, rw=[root], ro=[] if fast else win_box_ro(mb, root), net=bool(cfg_settings().get("sandbox_net", True)), env=extra_env, merge_stderr=True, cmdline=raw,
+                         **({"reuse": True, "ro_optional": ro_opt} if fast else {}))
     except TypeError:
         err = "this mshbox.py is too old (needs launch(..., cmdline=)): update it"
     except PROC_ERR + (RuntimeError,) as e:
@@ -2425,6 +2452,9 @@ def shell(cmd, cwd, stop, allow_bg=False, timeout=None):
         out = "\n".join(job.lines)
     rc = job.proc.returncode
     out = truncate_mid(out.strip("\n")) + (why or ("\n[exit code: %s]" % rc if rc else "")) + held
+    note = box_notes(job.proc)
+    if note:
+        out += "\n" + note
     return out.strip("\n") or "(no output)", cwd
 
 
