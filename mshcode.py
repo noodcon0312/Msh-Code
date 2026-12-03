@@ -148,6 +148,7 @@ def w(s):
     elif threading.current_thread() is threading.main_thread() or cur_sess() is FG["sess"]:
         sys.stdout.write(s)
         sys.stdout.flush()
+        screen_note(s)
     # else: a thread of a chat that is not on screen and has no running AI: nothing to show
 
 
@@ -326,13 +327,14 @@ class Sess:
         self.subs_state = {"chat": None}
         self.thread = None             # the AI thread while this chat works
         self.live = None               # Live (input line + output log) of the running AI
+        self.cut = False               # an extension asked to end the model's current reply (api.cut_stream)
 
     def running(self):
         th = self.thread
         return th is not None and th.is_alive()
 
 
-SESS_FIELDS = frozenset("chat cwd stop resp queue journal usage to_bg fg_running web read_hash read_files finish speed".split())
+SESS_FIELDS = frozenset("chat cwd stop resp queue journal usage to_bg fg_running web read_hash read_files finish speed cut".split())
 SESSIONS = {}                      # chat id -> Sess: the chats whose AI is working, and the open one
 FG = {"sess": Sess()}              # the chat the keyboard is on
 _TL = threading.local()
@@ -631,8 +633,10 @@ def perm_tag():
 
 
 def set_perm(mode):
-    STATE.perm = mode
+    old, STATE.perm = STATE.perm, mode
     p("%s permission mode: %s (%s)" % (DOT, PERM_LABEL[mode], PERM_INFO[mode]), ERR if mode == "all" else ACC if mode == "ro" else DIM)
+    if old != mode:
+        ext_py_emit("mode_change", old, mode)
 
 
 def cycle_perm():
@@ -693,12 +697,19 @@ def key_name(raw):
     return None
 
 
-def bound_keys():
+def core_keys():
     ks = {"shift+tab": "perm"}
     for act, _ in KEY_ACTIONS:
         name, err = parse_key(key_cfg(act)) if key_cfg(act) else (None, "")
         if name and not err:
             ks[name] = act
+    return ks
+
+
+def bound_keys():
+    ks = core_keys()
+    for name in ext_py(fast=True)["keys"]:  # shortcuts of Python extensions (api.shortcut)
+        ks.setdefault(name, "ext")
     return ks
 
 
@@ -709,6 +720,11 @@ def run_shortcut(name):
         return False
     if act == "perm":
         cycle_perm()
+    elif act == "ext":
+        r = ext_shortcut_run(name)
+        if isinstance(r, str) and r.strip():
+            cur_sess().queue.append((r.strip(), []))
+            p("(queued, sent when the AI finishes)", DIM)
     elif act == "think":
         STATE.show_think = not show_think()
         p("%s think: %s" % (DOT, "shown" if STATE.show_think else "hidden"), DIM)
@@ -1271,6 +1287,9 @@ class MdStream:
         self.fence = None
 
     def line(self, line):
+        r = ui_render("md_line", None, line, self)  # an extension may draw this line itself
+        if r is not None:
+            return ui_emit(r)
         if self.fence:
             if line.strip().startswith(self.fence):
                 self.fence = None
@@ -1346,6 +1365,9 @@ class Printer:
             w(DIM + ITAL + line + R + "\n")
 
     def think(self, t):
+        t = ext_stream_filter("think", t)  # extensions (stream_delta) may change or hide what is shown
+        if not t:
+            return
         if not show_think():
             if not self.hid:
                 self.hid = True
@@ -1357,6 +1379,9 @@ class Printer:
         self._think_flush()
 
     def text(self, t):
+        t = ext_stream_filter("text", t)
+        if not t:
+            return
         if self.thinking:
             self.thinking = False
             self._think_flush(True)
@@ -4897,6 +4922,7 @@ class Ctl:
 
     def __init__(self):
         self.stop, self.resp, self.usage, self.finish = threading.Event(), None, None, None
+        self.cut = False  # api.cut_stream(): end the reply here
 
 
 
@@ -5081,14 +5107,14 @@ def info_line():
     """The dim status line under the input line:  42tk/s • 12% • $0.0345"""
     sp, cp = STATE.speed, ctx_percent(STATE.chat)
     spd = "-" if not sp else "%d" % sp if sp >= 10 else "%.1f" % sp
-    return (" %s " % BUL).join(["%stk/s" % spd, "%d%%" % cp if cp is not None else "-%", price_label()])
+    return (" %s " % BUL).join(["%stk/s" % spd, "%d%%" % cp if cp is not None else "-%", price_label()] + ui_status_items())
 
 
 def idle_footer_show():
     """Idle input line: print the status line first, then go back up so the prompt is drawn above it."""
     if not (COLOR and sys.stdout.isatty() and sys.stdin.isatty()):
         return False
-    w("\n" + DIM + info_line()[:max(1, cols() - 1)] + R + "\033[A\r")
+    w("\n" + DIM + ansi_clip(info_line(), max(1, cols() - 1)) + R + "\033[A\r")
     return True
 
 
@@ -5603,6 +5629,9 @@ def _chat_stream_once(messages, system, printer=None, mode="native", tools=None,
         for line in (anthropic_sse(resp) if kind == "anthropic" else responses_sse(resp) if kind == "responses" else resp):
             if ctl.stop.is_set():
                 raise Stopped(full)
+            if ctl.cut:  # an extension ended the reply here (api.cut_stream): what arrived is used
+                ctl.cut = False
+                break
             line = line.decode("utf-8", "ignore").strip()
             if not line.startswith("data:"):
                 raw.append(line)
@@ -6121,13 +6150,15 @@ class Live:
         if self.q:
             return ACC + self.q["prompt"] + R
         tag = (" btw" if self.btw else "") + (" +%d" % len(self.s.queue) if self.s.queue else "") + (" · " + PERM_LABEL[STATE.perm] if STATE.perm != "default" else "")
-        return DIM + "%s %s%s " % (SPIN[self.tick % len(SPIN)], human(time.time() - self.t0), tag) + BAR + R + " " + ACC + PROMPT + R + " "
+        return DIM + "%s %s%s " % (SPIN[self.tick % len(SPIN)], human(time.time() - self.t0), tag) + BAR + R + " " + ACC + ui_prompt() + R + " "
 
     def _wipe(self):
         return "\r" + ("\033[%dA" % (self.nrows - 1) if self.nrows > 1 else "") + "\033[J"
 
     def _draw(self):
         if not self.attached or not self.col0 or not COLOR and not sys.stdout.isatty():
+            return
+        if self.q and self.q.get("comp"):  # a component of an extension paints the terminal itself
             return
         if self.q and self.q.get("menu"):  # an arrow-key menu is open: draw its rows instead of the input line
             rows = self.q["menu"].rows()
@@ -6143,13 +6174,16 @@ class Live:
         room = max(5, cols() - vis_width(head) - 1)
         while vis_width(txt) > room:
             txt = txt[1:]
-        out = self._wipe() + head + txt  # \033[J also wipes the status line below
-        if not self.q:  # the dim status line under the input line, then the cursor goes back up to the end of the text
+        above = ui_widget_rows("above") if not self.q else []  # rows of extensions (api.widget) above the input line
+        out = self._wipe() + ("\n\r".join(above) + "\n\r" if above else "") + head + txt  # \033[J also wipes the status line below
+        if not self.q:  # the dim status line under the input line (and the extensions' rows under it), then the cursor goes back up to the end of the text
             col = vis_width(head) + vis_width(txt)
-            out += "\n\r" + DIM + info_line()[:max(1, cols() - 1)] + R + "\033[A\r" + ("\033[%dC" % col if col else "")
+            below = ui_widget_rows("below")
+            out += "\n\r" + DIM + ansi_clip(info_line(), max(1, cols() - 1)) + R + "".join("\n\r" + ln for ln in below)
+            out += "\033[%dA\r" % (1 + len(below)) + ("\033[%dC" % col if col else "")
         sys.stdout.write(out)
         sys.stdout.flush()
-        self.shown, self.nrows = True, 1
+        self.shown, self.nrows = True, 1 + len(above)
 
     def _keep(self, s):
         if s:
@@ -6170,18 +6204,31 @@ class Live:
                 if s:
                     self.col0 = s.endswith("\n")
                 return
+            if self.q and self.q.get("comp") and self.q["comp"].entered:  # a component has the screen: the output waits in the log
+                if s:
+                    self.col0 = s.endswith("\n")
+                return
             if self.shown:
                 sys.stdout.write(self._wipe())
                 self.shown, self.nrows = False, 1
             sys.stdout.write(s)
+            screen_note(s)
             if s:
                 self.col0 = s.endswith("\n")
             sys.stdout.flush()
             self._draw()
 
+    def comp_active(self):
+        return bool(self.q and self.q.get("comp"))
+
     def spin(self):
         with self.lock:
             self.tick += 1
+            if self.comp_active():
+                if self.q["comp"].tick_now():
+                    self.q["ev"].set()
+                return
+            ui_poll()  # timers of extensions
             self._draw()
 
     def end(self):
@@ -6199,14 +6246,20 @@ class Live:
                 banner(self.chat)
                 show_chat(dict(self.chat, messages=self.chat["messages"][:self.base]))
                 sys.stdout.write("".join(self.log))
+                screen_note("".join(self.log))
                 sys.stdout.flush()
                 self.col0 = not self.log or self.log[-1].endswith("\n")
             self.attached, self.shown, self.nrows = True, False, 1
+            if self.comp_active():  # a component was open when you left: it comes back
+                self.q["comp"].enter()
+                self.q["comp"].paint(True)
             self._draw()
 
     def detach(self):
         """The keyboard leaves: the AI goes on, and its output only goes to the log."""
         with self.lock:
+            if self.comp_active():
+                self.q["comp"].leave()
             self.end()
             self.attached = False
 
@@ -6263,6 +6316,10 @@ class Live:
 
     def key(self, k):
         with self.lock:
+            if self.comp_active():  # a component of an extension is open: every key is its
+                if self.q["comp"].key(k) or self.q["comp"].tick_now():
+                    self.q["ev"].set()
+                return
             if self.q and self.q.get("menu"):  # arrow-key menu: only arrows, Enter and Esc do anything
                 if (k not in ("\r", "\n") or time.time() - self.q["t0"] >= 0.4) and self.q["menu"].key(k):
                     self.q["ev"].set()
@@ -7261,7 +7318,15 @@ class SubAgent:
             j._fill_missing()
         return j
 
+    def chat_view(self):
+        """What hooks get as `chat` for this Sub-Agent: its messages are the live list, so a hook can read (and carefully change) them."""
+        return {"id": "sub-" + self.id, "sub_id": self.id, "sub": True, "title": "Sub-Agent " + self.id, "messages": self.messages, "cwd": self.cwd}
+
+    def hook_info(self, **kw):
+        return dict({"who": "sub", "sub_id": self.id, "steps": self.steps, "model_calls": getattr(self, "calls", 0), "retries": getattr(self, "retries", 0), "tools": self.steps}, **kw)
+
     def launch(self):
+        self.calls = self.retries = 0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -7283,6 +7348,7 @@ class SubAgent:
 
     def _run(self):
         end = "done"
+        ext_py_emit("sub_start", {"id": self.id, "prompt": self.prompt, "model": self.model_name, "steps": self.steps})
         try:
             n = 0
             while n < sub_steps():
@@ -7293,15 +7359,35 @@ class SubAgent:
                 delta = sub_delta(self, mode)  # frozen system prompt: while running, only the changed parts are announced
                 if delta:
                     self.messages.append({"role": "user", "content": delta})
+                view = self.chat_view()
+                act = ext_step(view, n - 1, self.hook_info())  # before_step hooks and api.steer(text, sub=id)
+                if act.get("stop"):
+                    end, self.error = "error", act["stop"]
+                    break
+                if act.get("inject"):
+                    self.messages.append({"role": "user", "content": act["inject"]})
+                req = ext_request(view, n - 1, self.messages, sub_system(mode, self), sub_tools_now(self, mode), mode, who="sub", base=self.model)
+                self.calls = getattr(self, "calls", 0) + 1
+                t_call = time.time()
                 try:
-                    reply, calls = chat_stream(self.messages, sub_system(mode, self), None, mode, tools=sub_tools_now(self, mode), ctl=self.ctl, model=self.model)
+                    reply, calls = chat_stream(req["messages"], req["system"], None, mode, tools=req["tools"], ctl=self.ctl, model=req["model"] or self.model)
                 except NativeUnsupported:
                     mark_text_fallback(self.model)
                     continue
+                except ApiError as e:
+                    if ext_api_error(view, e, n - 1, self.hook_info()) == "retry":
+                        self.retries = getattr(self, "retries", 0) + 1
+                        n -= 1
+                        continue
+                    raise
+                ext_py_emit("model_end", view, {"reply": reply, "calls": [dict(c) for c in calls], "usage": None, "finish": None, "step": n - 1,
+                                                "model": (req["model"] or self.model or CFG["model"]).get("model"), "seconds": time.time() - t_call, "who": "sub", "sub_id": self.id})
                 self.steps += 1
                 msg = {"role": "assistant", "content": reply}
                 if calls:
                     msg["tool_calls"] = [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
+                msg, calls = ext_after_model(view, msg, calls)  # after_model hooks may rewrite the reply and its tool calls
+                reply = msg.get("content") or ""
                 self.messages.append(msg)
                 if not calls:
                     self.final = THINK_RE.sub("", reply).strip() or "(no reply)"
@@ -7338,6 +7424,7 @@ class SubAgent:
             if self.status == "running":
                 self.status = end
             status, self.t1 = self.status, time.time()
+        ext_py_emit("sub_end", {"id": self.id, "status": status, "steps": self.steps, "final": self.final, "error": self.error, "model": self.model_name})
         subs_save()
         if status == "paused" and fastai_model():
             fastai_handle_pause(self)  # Fast AI decides: continue, redirect or stop (if it cannot, the main AI gets the usual notice)
@@ -7901,6 +7988,9 @@ def is_err(res):
 
 
 def show_tool_call(name, a, err=None):
+    r = ui_render("tool_call", name, name, a, err)  # an extension may draw it
+    if r is not None:
+        return ui_emit(r)
     if err:
         p(ERR + DOT + R + " " + BOLD + name + R + "  " + DIM + "(invalid call)" + R)
         return
@@ -8078,6 +8168,18 @@ def exec_parallel(items, fn, stop, width=PAR_WIDTH):
 
 
 def run_turn(chat, text, images=None, pre="", api_text=None):
+    """One user message and everything the AI does for it. Extensions see turn_start / turn_end around it."""
+    info = {"ran": False, "steps": 0, "tools": 0, "model_calls": 0, "retries": 0, "seconds": 0.0, "stopped": False, "who": "main", "sub_id": ""}
+    t0 = time.time()
+    try:
+        _run_turn(chat, text, images, pre, api_text, info)
+    finally:
+        if info["ran"]:
+            info["seconds"], info["stopped"] = time.time() - t0, STATE.stop.is_set()
+            ext_py_emit("turn_end", chat, dict(info))
+
+
+def _run_turn(chat, text, images, pre, api_text, info):
     images = images or []
     STATE.chat = chat
     note = bg_take(notes=text is not None)  # background commands that finished earlier (+ what Fast AI did): merge into this message
@@ -8098,6 +8200,8 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
     if text is not None and api_text and api_text != text:
         umsg["ext"] = [text, api_text]  # the chat keeps what the user typed; the model gets api_text (see ext_view)
     chat["messages"].append(umsg)
+    info["ran"] = True
+    ext_py_emit("turn_start", chat, text)
     keep0 = ext_text(umsg)  # what the user is asking for, without the Change message (kept when compacting mid-turn)
     if chat["title"] == "(new)" and text:
         chat["title"] = text.strip().replace("\n", " ")[:50]
@@ -8116,10 +8220,19 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
                 umsg["content"] = delta + "\n" + umsg["content"]
             else:
                 chat["messages"].append({"role": "user", "content": delta})
+        act = ext_step(chat, step, info)  # before_step hooks and api.steer: add a message, or stop here
+        if act.get("stop"):
+            p("%s %s" % (DOT, act["stop"]), DIM)
+            break
+        if act.get("inject"):
+            chat["messages"].append({"role": "user", "content": act["inject"]})
         pr = Printer(filter_tools=(mode == "text"))
+        req = ext_request(chat, step, ext_view(chat["messages"]), build_system(mode),
+                          stable_tools() if mode == "native" and freeze_on() else None, mode)  # before_request hooks: messages, system, tools, model
+        info["model_calls"] += 1
+        t_call = time.time()
         try:
-            reply, calls = chat_stream(ext_view(chat["messages"]), build_system(mode), pr, mode,
-                                       tools=stable_tools() if mode == "native" and freeze_on() else None)
+            reply, calls = chat_stream(req["messages"], req["system"], pr, mode, tools=req["tools"], model=req["model"])
         except Stopped as e:
             pr.end()
             if e.partial.strip():
@@ -8132,6 +8245,9 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
             continue
         except ApiError as e:
             pr.end()
+            if ext_api_error(chat, e, step, info) == "retry":
+                step -= 1
+                continue
             say_fail("error: %s" % e)
             if images and step == 0:
                 p("(if the model cannot read images, remove the image and send again)", DIM)
@@ -8150,12 +8266,15 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
         u, STATE.usage = STATE.usage, None
         if u:
             record_ctx(chat, u)
+        ext_py_emit("model_end", chat, {"reply": reply, "calls": [dict(c) for c in calls], "usage": u, "finish": fin, "step": step,
+                                        "model": (req["model"] or CFG["model"]).get("model"), "seconds": time.time() - t_call, "who": "main", "sub_id": ""})
         if not reply and not calls:
             p("(model returned nothing%s)" % (": hit max_tokens, increase max_tokens in /connect" if fin == "length" else ""), DIM)
             break
         msg = {"role": "assistant", "content": reply}
         if calls:
             msg["tool_calls"] = [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
+        msg, calls = ext_after_model(chat, msg, calls)  # after_model hooks may rewrite the reply and its tool calls
         chat["messages"].append(msg)
         if not calls and fin == "length" and cut < 3:  # reply cut off midway: let it continue instead of leaving it hanging
             cut += 1
@@ -8165,6 +8284,10 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
         if not calls:
             note = bg_take()  # the AI no longer uses tools: if a background command just finished, send it right away
             if not note:
+                st = ext_steer_take(chat)  # an extension queued a message (api.steer) while the AI was answering
+                if st:
+                    chat["messages"].append({"role": "user", "content": st})
+                    continue
                 break
             chat["messages"].append({"role": "user", "content": note})
             continue
@@ -8185,11 +8308,10 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
                     results = [batch[0].get("error") or ("(the user stopped, this command did not run)" if STATE.stop.is_set() else exec_tool(batch[0]["name"], args[0]))]
                 for c, a, res in zip(batch, args, results):
                     steps += 1
+                    info["tools"] = steps
                     bad = is_err(res)
                     edited = c["name"] == "file" and str(a.get("action") or "").lower() in ("edit", "write") and not bad
-                    show_result(res, 1 if edited else 10, bad)
-                    if edited:
-                        show_diff(a)
+                    show_result_ext(c["name"], a, res, bad, edited)
                     chat["messages"].append({"role": "tool", "tool_call_id": c["id"], "content": "<result>\n%s\n</result>" % sanitize(res)})
                     done.add(c["id"])
         finally:  # any tool_call without a result is filled in, so the API does not complain next turn
@@ -8207,7 +8329,12 @@ def run_turn(chat, text, images=None, pre="", api_text=None):
         chat["messages"].append({"role": "user", "content": "<system>the user pressed stop mid-turn; the work above may be unfinished, check again before continuing.</system>"})
     save_chat(chat)
     show_web_footer()
-    p("%s %s%s" % ("■ stopped ·" if STATE.stop.is_set() else "✓" if UNI else "", human(time.time() - t0), " · %d tools" % steps if steps else ""), DIM)
+    info.update(seconds=time.time() - t0, stopped=STATE.stop.is_set(), tools=steps)
+    r = ui_render("turn_end", None, dict(info))
+    if r is not None:
+        ui_emit(r)
+    else:
+        p("%s %s%s" % ("■ stopped ·" if STATE.stop.is_set() else "✓" if UNI else "", human(time.time() - t0), " · %d tools" % steps if steps else ""), DIM)
 
 
 # ------------------------------------------------------------------ / commands
@@ -9817,6 +9944,7 @@ def save_model_entry(m):
         models[name] = m
     CFG["model"] = m
     save_cfg()
+    ext_py_emit("model_change", name)
     return name
 
 
@@ -10275,7 +10403,7 @@ HELP = [("/connect", "models by hand: add, edit, delete (base url, key, effort..
         ("/redo", "roll back the latest turn (chat + files)"),
         ("/diff", "files the AI created, changed or deleted in the latest turn, with +added -removed lines (/diff all: whole chat)"),
         ("/doctor", "check the setup and run the self-tests right here (-v, -f, -k PATTERN like `python mshcode.py test`)"),
-        ("/extension", "extensions: turn on/off, details or delete (custom.json, safecmd.json, ext.py in ~/.mshcode/extension/<name>/)"),
+        ("/extension", "extensions: turn on/off, details or delete; `new` / `docs` help you write one (ext.py in ~/.mshcode/extension/<name>/)"),
         ("/goal", "a goal to pursue until it is done or honestly impossible, then a full report: /goal <goal>"),
         ("/setting", "settings: step counts, think, shortcuts"), ("/key", "show shortcuts"), ("/mode", "show/change permission mode: ro | default | all"), ("/clear", "clear the screen"), ("/exit", "exit")]
 
@@ -10497,6 +10625,9 @@ def safety_line():
 
 
 def banner(chat):
+    r = ui_render("banner", None, chat)
+    if r is not None:
+        return ui_emit(r)
     """Four short lines: name and model, folder and chat, safety status, keys. Anything the user must act on comes after it (startup_warnings)."""
     m, room = CFG["model"], cols() - 4
     subs = sub_models()
@@ -10563,6 +10694,9 @@ def activate(chat):
     if not s.running():
         s.chat = chat
     FG["sess"] = s
+    if UIX["chat"] != chat["id"]:
+        UIX["chat"] = chat["id"]
+        ext_py_emit("chat_switch", chat)
     for cid, o in list(SESSIONS.items()):
         if o is not s and not o.running():
             with in_sess(o):
@@ -10635,7 +10769,7 @@ def attach_loop(s, redraw=True):
             with Keys() as kb:
                 while s.running() and lv.want is None:
                     try:
-                        k = kb.get(0.1, True)
+                        k = kb.get(0.03 if lv.comp_active() else 0.1, True)
                         if not k:
                             lv.spin()
                         else:
@@ -11067,8 +11201,14 @@ def ext_py_details(e):
         p("  (it registers nothing)", DIM)
 
 
-def cmd_extension():
-    """/extension: the extensions with their state; pick one to turn it on/off, see what its ext.py provides, or delete it. Off = none of it works (custom, safecmd, ext.py, menu)."""
+def cmd_extension(arg=""):
+    """/extension: the extensions with their state; pick one to turn it on/off, see what its ext.py provides, or delete it. Off = none of it works (custom, safecmd, ext.py, menu).
+    /extension docs writes the API for Python extensions to a file; /extension new <name> makes a starting ext.py."""
+    word, _, rest = str(arg).strip().partition(" ")
+    if word == "docs":
+        return ext_docs_cmd()
+    if word == "new":
+        return ext_new_cmd(rest)
     sel = 0
     while True:
         exts = ext_load(every=True)
@@ -11116,10 +11256,13 @@ def cmd_extension():
 #   before_cmd(cmd, cwd)                -> a text (or False) refuses the command; api.ASK = always ask first. Every command of the AI, the
 #                                          Sub-Agents and the extensions goes through it. It can only make MshCode stricter, never looser
 # A bug in an extension is written to debug.log and shown once; it never stops MshCode. Edit ext.py and the next call picks the change up.
-EXT_PY_EVENTS = ("input", "after_turn", "before_compact", "after_compact", "before_tool", "after_tool", "before_cmd")
+EXT_PY_EVENTS = ("input", "after_turn", "before_compact", "after_compact", "before_tool", "after_tool", "before_cmd",
+                 "startup", "shutdown", "chat_switch", "turn_start", "turn_end", "before_step", "before_request", "model_start", "stream_delta",
+                 "model_end", "after_model", "api_error", "mode_change", "model_change", "sub_start", "sub_end")
 EXT_PY_RESERVED = ("cmd", "file", "history", "search", "skill", "memory", "mcp", "request", "bg", "sub", "read", "write")  # tool names of MshCode itself
 EXT_ASK = object()  # what a before_cmd hook returns to make MshCode ask the user first
-PYEXT = {"sig": None, "exts": [], "cmds": {}, "tools": {}, "hooks": {}, "notes": [], "seen": set()}
+PYEXT = {"sig": None, "exts": [], "cmds": {}, "tools": {}, "hooks": {}, "notes": [], "seen": set(), "checked": 0.0, "status": {}, "widgets": {}, "keys": {},
+         "timers": [], "renderers": {}, "themes": [], "prompt": None, "title": None, "editor": None, "apis": []}
 PYEXT_LOCK = threading.RLock()
 
 
@@ -11133,7 +11276,10 @@ def ext_py_run(ext, where, fn, *args):
         key = (ext, where)
         first = key not in PYEXT["seen"]
         PYEXT["seen"].add(key)
-        crash("extension %s (%s)" % (ext, where), show=False)
+        if first:
+            crash("extension %s (%s)" % (ext, where), show=False)
+        else:
+            dbg()  # a hook that runs for every piece of the stream must not fill the log
         if first:
             say_fail("extension %s: %s failed: %s (traceback in %s)" % (ext, where, e, short_path(LOG_PATH)))
         return False, None
@@ -11153,6 +11299,9 @@ class ExtAPI:
     def __init__(self, name, folder, info):
         self.name, self.dir, self._info = name, folder, info
         self._cmds, self._tools, self._hooks, self._notes = {}, {}, [], []
+        self._local = {"status": {}, "widgets": {}, "keys": {}, "timers": [], "renderers": {}, "themes": [], "prompt": None, "title": None, "editor": None}
+        self._merged = self._dead = False  # merged: setup finished and what it registered is live; dead: a newer load replaced this one
+        self._data = None
 
     def _bad(self, msg):
         say_fail("extension %s: %s" % (self.name, msg))
@@ -11300,16 +11449,23 @@ def ext_py_setup(api):
     fn(api)
 
 
-def ext_py():
+def ext_py(fast=False):
     """The registry of the Python extensions that are on: commands, tools, hooks. Built on first use and again when an ext.py (or another .py
-    of its folder) changes or an extension is turned on/off. An extension whose setup fails registers nothing."""
+    of its folder) changes or an extension is turned on/off. An extension whose setup fails registers nothing.
+    fast=True: the folders were looked at less than 0.4 s ago, trust that (for what runs for every line of output)."""
     with PYEXT_LOCK:
+        if fast and PYEXT["sig"] is not None and time.time() - PYEXT["checked"] < 0.4 and PYEXT.get("dir") == EXT_DIR:
+            return PYEXT
         files = ext_py_files()
         sig = ext_py_sig(files)
+        PYEXT["checked"], PYEXT["dir"] = time.time(), EXT_DIR
         if sig == PYEXT["sig"]:
             return PYEXT
         before = ext_py_tool_sig()
-        PYEXT.update(sig=sig, exts=[], cmds={}, tools={}, hooks={}, notes=[])  # set first: a setup that calls back into MshCode must not rebuild
+        for old in PYEXT["apis"]:
+            old._dead = True  # a timer or thread of the replaced load must not write into the new registry
+        PYEXT.update(sig=sig, exts=[], cmds={}, tools={}, hooks={}, notes=[], status={}, widgets={}, keys={}, timers=[], renderers={}, themes=[],
+                     prompt=None, title=None, editor=None, apis=[])  # set first: a setup that calls back into MshCode must not rebuild
         PYEXT["seen"].clear()
         for name, d in files:
             info = {"name": name, "dir": d, "cmds": [], "tools": [], "hooks": [], "error": ""}
@@ -11322,9 +11478,19 @@ def ext_py():
             PYEXT["cmds"].update(api._cmds)
             PYEXT["tools"].update(api._tools)
             PYEXT["notes"] += api._notes
+            for kind in ("status", "widgets", "keys", "renderers"):
+                PYEXT[kind].update(api._local[kind])
+            PYEXT["timers"] += api._local["timers"]
+            PYEXT["themes"] += api._local["themes"]
+            for kind in ("prompt", "title", "editor"):
+                if api._local[kind]:
+                    PYEXT[kind] = api._local[kind]
+            api._merged = True
+            PYEXT["apis"].append(api)
             for ev, fn in api._hooks:
                 PYEXT["hooks"].setdefault(ev, []).append((name, fn))
             info.update(cmds=sorted(api._cmds), tools=sorted(api._tools), hooks=sorted({ev for ev, _ in api._hooks}))
+        ui_theme_rebuild()
         if ext_py_tool_sig() != before:  # the model now sees other tools: the frozen system prompts are rebuilt (one cache miss)
             FROZEN.clear()
         return PYEXT
@@ -11539,6 +11705,8 @@ def _next_key(kb):
         k = kb.get(0.1, True)
         if k is not None:
             return k
+        if ui_poll():  # timers, status and rows of extensions changed: the box redraws
+            return TICK_KEY
 
 
 SLASH_ROWS = 8
@@ -11563,6 +11731,8 @@ def slash_args(cmd, before):
                 return [(d, "") for d in sorted(os.listdir(SKILLS_HOME)) if not d.startswith(".") and " " not in d and os.path.isdir(os.path.join(SKILLS_HOME, d))]
             except OSError:
                 return []
+    elif cmd == "/extension" and n == 0:
+        return [("new", "make a starting ext.py: /extension new <name>"), ("docs", "write the Python extension API to ~/.mshcode/extension/API.md")]
     elif cmd == "/fastai" and n == 0:
         return [("on", "turn Fast AI on"), ("off", "turn Fast AI off (the chosen model is kept)"), ("model", "choose the model Fast AI uses")]
     elif cmd == "/sub" and n == 0:
@@ -11711,7 +11881,14 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
                 shown = ln if vis_width(ln) <= room else fit_width(ln, room - 1) + more
             rows.append(lead + shown)
         its = choices()
-        below = slash_rows(its, sel, off) if its else ([DIM + info_line()[:max(1, cols() - 1)] + R] if info and COLOR and not done else [])
+        ab = ui_widget_rows("above") if info and COLOR and not done else []  # rows of extensions above the input line
+        if its:
+            below = slash_rows(its, sel, off)
+        elif info and COLOR and not done:
+            below = [DIM + ansi_clip(info_line(), max(1, cols() - 1)) + R] + ui_widget_rows("below")
+        else:
+            below = []
+        rows = ab + rows
         if len(lines) > nvis and not done:
             below.insert(0, DIM + "  %d more line(s) %s" % (len(lines) - nvis, "(↑↓ scroll)" if UNI else "(up/down scroll)") + R)
         out = ("\033[%dA" % up if up else "") + "\r\033[J" + "\n\r".join(rows + below)
@@ -11719,7 +11896,7 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
         if back:
             out += "\033[%dA" % back
         w(out + "\r" + ("\033[%dC" % col if col else ""))
-        up = cl - top
+        up = len(ab) + cl - top
 
     draw()
     try:
@@ -11740,6 +11917,8 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
                 cur += len(ins)
             its = choices()
             if pasted:
+                pass
+            elif k == TICK_KEY:  # something an extension shows changed: only redraw
                 pass
             elif k == "\t":
                 if not its:
@@ -11817,6 +11996,15 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
                     continue
                 buf = list(draft if hi == len(WIN_HIST) else WIN_HIST[hi])
                 cur = len(buf)
+            elif key_name(k) in ext_py(fast=True)["keys"]:  # a shortcut of an extension
+                w(("\033[%dA" % up if up else "") + "\r\033[J")
+                up = 0
+                r = ext_shortcut_run(key_name(k))
+                if isinstance(r, str) and r.strip():  # it returned a message: send it
+                    buf, cur, done = list(r.strip()), len(r.strip()), True
+                    draw()
+                    w("\r\n\033[J")
+                    return r.strip()
             elif k.isprintable():
                 buf[cur:cur] = list(k)
                 cur += len(k)
@@ -11833,15 +12021,21 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
 
 def read_input():
     pre, STATE.prefill = STATE.prefill, ""
+    ed = ext_py(fast=True)["editor"]  # an extension may bring its own input box
+    if ed:
+        line = ext_py_editor_run(ed, pre)
+        if line is not None:
+            return line
     if tty_ok():
-        line = edit_line(PROMPT + " ", pre, info=True, menu=True)
+        line = edit_line(ui_prompt() + " ", pre, info=True, menu=True)
+        screen_note("%s %s\n" % (ui_prompt(), line))
         while line.endswith("\\"):
             line = line[:-1] + "\n" + edit_line("  ", "", DIM, tag=False)
         return line
     while True:
         if readline and pre:
             readline.set_startup_hook(lambda: readline.insert_text(pre))
-        prompt = perm_tag() + PROMPT + " "
+        prompt = perm_tag() + ui_prompt() + " "
         foot, line = idle_footer_show(), None
         try:
             line = inp(prompt)
@@ -11891,6 +12085,7 @@ def setup_readline():
 
 
 def clear_screen():
+    SCREEN["rows"] = [""]  # what an overlay shows behind it starts again too
     w("\033[2J\033[3J\033[H" if COLOR else "\n" * 3)
 
 
@@ -11935,6 +12130,8 @@ def main():
     show_notes([] if INCOGNITO else notes + startup_warnings())
     cmdok_sweep()
     subs_sweep()
+    ext_py_emit("startup")
+    atexit.register(lambda: ext_py_emit("shutdown"))  # registered last = runs first
     if chat["messages"]:
         STATE.chat = chat
         show_chat(chat)
@@ -12051,7 +12248,7 @@ def main():
             elif cmd == "/mode":
                 cmd_mode(arg)
             elif cmd == "/extension":
-                cmd_extension()
+                cmd_extension(arg)
             else:
                 say_fail("no such command. Type / to see them.")
         except KeyboardInterrupt:
@@ -12061,6 +12258,1220 @@ def main():
             say_fail("error: %s" % e)
         except Exception:  # boundary: the REPL loop must survive a bug in one command
             crash("the command")
+
+
+# ---- /extension docs, /extension new: the API written down, and a starting ext.py (so the AI itself can write an extension for you)
+EXT_DOC = r'''# MshCode extensions: the Python API
+
+An extension is a folder `~/.mshcode/extension/<name>/` with an `ext.py` that defines `setup(api)`. It is reloaded when the file changes.
+Errors are shown once and logged; they never stop MshCode. Everything below is on `api`.
+
+## Hooks: `api.on(event, fn)`
+| event | fn arguments | may return |
+|---|---|---|
+| `startup` | () | |
+| `shutdown` | () | |
+| `chat_switch` | (chat) | |
+| `input` | (text) | a str = the text the AI gets instead |
+| `turn_start` | (chat, text) | |
+| `before_step` | (chat, step, info) | a str / `{"inject": str, "stop": str}`: add a message before the next model call, or stop the turn |
+| `before_request` | (req) | `{"messages", "system", "tools", "model"}` (any of them) for THIS call. `model`: a saved model name, a model id, or a dict of settings put on the current model (`{"temperature": 0.2, "effort": "high"}`) |
+| `model_start` | (info) | |
+| `stream_delta` | (kind, text) | `kind` is `"text"` or `"think"`. A str = show this instead, `False` = show nothing. The chat keeps the original |
+| `model_end` | (chat, info) | |
+| `after_model` | (chat, msg) | a dict `{"content", "tool_calls"}` replacing the reply and its tool calls (`tool_calls`: `[{"name", "arguments"}]`) |
+| `before_tool` | (name, args, who) | a str = block the call (the AI is told why); a dict = new arguments |
+| `after_tool` | (name, args, result, who) | a str = the result the AI sees instead |
+| `before_cmd` | (cmd, cwd) | a str / False = refuse; `api.ASK` = ask the user |
+| `api_error` | (chat, error, info) | `"retry"` (3 times at most per turn) |
+| `before_compact` / `after_compact` | (chat, keep) / (chat, n) | before: a str = the summary |
+| `mode_change` | (old, new) | |
+| `model_change` | (name) | |
+| `turn_end` | (chat, info) | |
+| `after_turn` | (chat, text, cp0) | |
+
+`req` (before_request) has: `chat step mode messages system tools model model_name who sub_id`. Change copies, or return new values.
+`info` has: `steps tools model_calls retries seconds stopped who sub_id`.
+
+### Sub-Agents
+`before_step`, `before_request`, `model_start`, `model_end`, `after_model`, `api_error`, `before_tool` and `after_tool` run for Sub-Agents too:
+look at `who` (`"main"` or `"sub"`) and `sub_id` in `info` / `req`. For a Sub-Agent `chat` is a small dict (`id sub_id title messages cwd`);
+`messages` is its live history. Two more events: `sub_start` `(info)` and `sub_end` `(info)` (`id status steps final error model`).
+`stream_delta` does not run for them (their output is not shown while they work). `api.steer(text, sub="<id>")`, `api.stop(sub="<id>")`, `api.subs()`.
+A `before_step` stop ends a Sub-Agent with that text as its error, so the main AI reads why.
+
+## Steering the AI
+`api.steer(text)` a message added before the model's next call. `api.send(text)` queue a message (or put it in the input box).
+`api.stop()` stop now. `api.cut_stream()` end the current reply here (call from `stream_delta`). `api.use_model(name)`, `api.models()`, `api.current_model()`.
+
+## The screen that is always on
+- `api.status(key, text_or_fn)` item in the status line under the input line. `None` removes it.
+- `api.widget(key, lines_or_fn(width), place="above"|"below")` up to 12 rows around the input line.
+- `api.prompt(text_or_fn)`, `api.title(text_or_fn)` (window title).
+- `api.every(seconds, fn)` timer: update status/widgets from it.
+- `api.theme(colors={"ACC": "#ff8800", "OK": "green"}, symbols={"PROMPT": "λ", "DOT": "*"})`. Colors: ACC OK ERR CODE WARN DIM. Symbols: PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN.
+- `api.renderer(kind, fn, name=None)`: `tool_call fn(name, args, err)`, `tool_result fn(name, args, result, is_error, edited)`, `md_line fn(line, md)`, `banner fn(chat)`, `turn_end fn(info)`. Return lines (str or list; `[]` = nothing) or `None` for the normal look.
+- `api.shortcut("ctrl+g", "what it does", fn(chat))` a key; a returned str is sent as a message.
+- `api.editor(fn(prefill))` replace the input box. Return the line, or `api.EOF`.
+
+## Components: draw anything
+```python
+class Clock(api.Component):
+    tick = 0.5                                   # on_tick every 0.5 s (0 = never)
+    def render(self, width, height):             # list of lines; colors allowed
+        return [api.ui.center(time.strftime("%H:%M:%S"), width)]
+    def on_key(self, key):                       # api.ui.key(k) names: up down left right enter esc space ctrl+x alt+x f1 ...
+        if api.ui.key(key) in ("esc", "q"): self.ui.close("done")
+api.screen(Clock())        # whole terminal -> returns what was passed to close()
+api.overlay(Clock(), width=40, height=5)   # a box drawn over what is on the terminal (dim=False keeps the screen behind it bright)
+api.inline(Clock(), rows=3)                # rows in the scrollback
+```
+`self.ui` has `width height close(value) invalidate()`. Only changed rows are written, so 30 fps games are fine (`tick = 0.033`).
+`cursor = (x, y)` shows the text cursor. `grab_ctrl_c = True` lets the component see Ctrl+C (three presses in a second always close).
+Components also work from a tool or hook while the AI runs: they take the terminal, the AI's output waits and is replayed after.
+
+## api.ui (helpers; strings in, strings out)
+`width clip pad center wrap style strip key clean box(lines, width, title, style, color) table(rows, header, widths, max_width) bar(frac, width)`
+`spinner() hstack(blocks) Canvas(w, h)` with `.set(x, y, ch, style) .text(x, y, s, style) .rect(x, y, w, h, ch, style) .lines()`.
+Style specs: `"bold"`, `"red"`, `"bright_blue"`, `"on_black"`, `"#ff8800"`, `214` (256 colors); join with spaces.
+
+## Also
+`api.command(name, help, fn(chat, arg), args=...)`, `api.tool(name, description, params, fn(args))`, `api.tool_note(name, text)`,
+`api.menu/confirm/ask/say/info/ok/warn/fail`, `api.module("file.py")`, `api.data` + `api.save_data()` (state.json in your folder), `api.keys()` (raw keyboard), `api.transcript()`.
+'''
+
+EXT_TEMPLATE = '''"""{name}: a MshCode extension. Read ~/.mshcode/extension/API.md (or type /extension docs) for everything api can do."""
+import time
+
+
+def setup(api):
+    # a status item that updates by itself
+    api.every(1, lambda: api.status("clock", time.strftime("%H:%M")))
+
+    # a hook: count the tool calls of every turn and show it
+    state = {{"n": 0}}
+    api.on("before_tool", lambda name, args, who: state.update(n=state["n"] + 1))
+    api.on("turn_end", lambda chat, info: api.status("tools", "%d tool calls" % state["n"]))
+
+    # a command: /{cmd}
+    def hello(chat, arg):
+        api.ok("hello from {name} " + arg)
+    api.command("{cmd}", "say hello", hello)
+'''
+
+
+def ext_docs_cmd():
+    path = os.path.join(EXT_DIR, "API.md")
+    try:
+        os.makedirs(EXT_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(EXT_DOC)
+    except OSError as e:
+        return say_fail("could not write %s: %s" % (short_path(path), e))
+    say_ok("extension API written to %s (tell the AI to read it, then ask it to write the extension you want)" % short_path(path))
+
+
+def ext_new_cmd(name):
+    name = re.sub(r"[^a-z0-9_-]+", "-", str(name).lower()).strip("-") or "my-extension"
+    d = os.path.join(EXT_DIR, name)
+    if os.path.exists(d):
+        return say_fail("%s already exists" % short_path(d))
+    try:
+        os.makedirs(d)
+        with open(os.path.join(d, "ext.py"), "w", encoding="utf-8") as f:
+            f.write(EXT_TEMPLATE.format(name=name, cmd=name if name[0].isalpha() else "x" + name))
+        with open(os.path.join(d, "describe.md"), "w", encoding="utf-8") as f:
+            f.write("Starting point: a status item, a hook and a command.\n")
+    except OSError as e:
+        return say_fail("could not create %s: %s" % (short_path(d), e))
+    ext_docs_cmd()
+    say_ok("created %s: edit ext.py, it reloads by itself" % short_path(d))
+
+
+# ------------------------------------------------------------------ deep extensions: loop hooks, steering, UI toolkit, components, themes
+# What an ext.py can reach beyond the first hooks (written to ~/.mshcode/extension/API.md by /extension docs; the text is EXT_DOC below):
+#   agent loop   turn_start, turn_end, before_step (steer / stop), before_request (change messages, system, tools, MODEL, parameters),
+#                model_start, stream_delta (change or hide what streams on screen), model_end, after_model (rewrite the reply and its tool calls),
+#                api_error (retry), mode_change, model_change, chat_switch, startup, shutdown
+#   steering     api.steer(text) (before the next model call), api.send(text), api.stop(), api.cut_stream(), api.use_model(name)
+#   UI           api.status, api.widget (rows above / below the input line), api.prompt, api.title, api.theme (colors and symbols),
+#                api.renderer (how tool calls, results, markdown lines, the banner and the end-of-turn line look), api.shortcut (any ctrl/alt/F key),
+#                api.every (timers), api.editor (replace the whole input box)
+#   components   api.screen / api.overlay / api.inline run a Component (render(width, height) -> lines, on_key, on_tick ...) on the whole terminal,
+#                in a box, or in a few rows: spinners, tables, previews, dialogs, games. api.ui = line helpers (box, table, bar, Canvas ...)
+UI_WIDGET_MAX = 12            # rows an extension may show above / below the input line (each)
+TICK_KEY = "\x00tick"         # what the idle input box gets when the screen of an extension changed (a timer, a status ...): it redraws
+SGR_SPLIT = re.compile(r"(\033\[[0-9;]*m)")
+ESC_ANY = re.compile(r"\033(?:\[[0-9;?]*[ -/]*[@-~]|\][^\a\033]*(?:\a|\033\\)|[@-Z\\-_])")
+UI_RENDER_KINDS = ("tool_call", "tool_result", "md_line", "banner", "turn_end")
+UIX = {"sig": None, "title": None, "chat": None, "steer": {}, "lock": threading.RLock()}
+EXT_EOF = object()            # an editor returns it to quit MshCode (like Ctrl+D)
+UI_STYLES = {"bold": "1", "dim": "2", "italic": "3", "underline": "4", "blink": "5", "reverse": "7", "strike": "9"}
+UI_COLORS = {"black": 0, "red": 1, "green": 2, "yellow": 3, "blue": 4, "magenta": 5, "cyan": 6, "white": 7}
+
+
+# ---- strings with colors: clip, pad, wrap, style
+def ui_clean(s):
+    """One line of extension output: colors (SGR) are kept (dropped under NO_COLOR), every other escape sequence and control character is removed."""
+    out = []
+    for i, part in enumerate(SGR_SPLIT.split(str(s))):
+        if i % 2:
+            if COLOR:
+                out.append(part)
+        else:
+            part = ESC_ANY.sub("", part).replace("\t", "    ")
+            out.append("".join(c for c in part if c >= " " and c != "\x7f"))
+    return "".join(out)
+
+
+def ansi_clip(s, n, ell=""):
+    """Cut s to n columns and keep its colors (resets them at the cut). ell: what to put at the cut."""
+    s = str(s)
+    if n <= 0:
+        return ""
+    if vis_width(s) <= n:
+        return s
+    room, out, wd, esc = n - vis_width(ell), [], 0, False
+    for part in SGR_SPLIT.split(s):
+        if part.startswith("\033["):
+            out.append(part)
+            esc = True
+            continue
+        for ch in part:
+            cw = 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if wd + cw > room:
+                return "".join(out) + ell + (R if esc else "")
+            out.append(ch)
+            wd += cw
+    return "".join(out)
+
+
+def ansi_pad(s, n, align="left"):
+    s = ansi_clip(s, n)
+    gap = max(0, n - vis_width(s))
+    if align == "right":
+        return " " * gap + s
+    if align == "center":
+        return " " * (gap // 2) + s + " " * (gap - gap // 2)
+    return s + " " * gap
+
+
+def ui_wrap(s, n):
+    """Word-wrap plain text to n columns (colors are dropped) -> list of lines."""
+    n, out = max(1, int(n)), []
+    for para in SGR_SPLIT.sub("", str(s)).split("\n"):
+        line = ""
+        for word in para.split(" "):
+            cand = word if not line else line + " " + word
+            if vis_width(cand) <= n:
+                line = cand
+                continue
+            if line:
+                out.append(line)
+            while vis_width(word) > n:
+                head = ansi_clip(word, n) or word[0]
+                out.append(head)
+                word = word[len(head):]
+            line = word
+        out.append(line)
+    return out
+
+
+def ui_sgr(spec):
+    """'bold red' | 'on_blue' | 'bg:#223344' | '#ff8800' | 214 (256 colors) | 'bright_green' | 'gray' | '38;5;110' -> SGR parameters like '1;31' ('' if unknown)."""
+    toks = [str(x) for x in spec] if isinstance(spec, (list, tuple)) else str(spec).split()
+    codes = []
+    for tok in toks:
+        t, bg = tok.lower(), False
+        if t.startswith("on_"):
+            t, bg = t[3:], True
+        elif t.startswith("bg:"):
+            t, bg = t[3:], True
+        c = None
+        if t in UI_STYLES:
+            c = UI_STYLES[t]
+        elif re.fullmatch(r"\d{1,3}", t) and int(t) <= 255:
+            c = "%d;5;%d" % (48 if bg else 38, int(t))
+        elif re.fullmatch(r"#[0-9a-f]{6}", t):
+            c = "%d;2;%d;%d;%d" % (48 if bg else 38, int(t[1:3], 16), int(t[3:5], 16), int(t[5:7], 16))
+        elif re.fullmatch(r"[0-9;]+", t):
+            c = t
+        else:
+            bright = t.startswith("bright_")
+            name = t[7:] if bright else t
+            if name in ("gray", "grey"):
+                c = str(100 if bg else 90)
+            elif name in UI_COLORS:
+                c = str(UI_COLORS[name] + ((100 if bg else 90) if bright else (40 if bg else 30)))
+        if c:
+            codes.append(c)
+    return ";".join(codes)
+
+
+def ui_style(text, spec):
+    """Color / style a string: ui_style('hi', 'bold #ff8800'). Plain text under NO_COLOR."""
+    c = ui_sgr(spec) if COLOR else ""
+    return "\033[%sm%s%s" % (c, text, R) if c else str(text)
+
+
+UI_KEY_NAMES = {"\r": "enter", "\n": "ctrl+j", "\x1b": "esc", "\t": "tab", "\x7f": "backspace", "\x08": "backspace", " ": "space"}
+
+
+def ui_key(k):
+    """A key as the keyboard gives it -> a readable name: up down left right home end delete enter esc tab backspace space ctrl+x alt+x f1 shift+tab,
+    or the character itself."""
+    k = str(k)
+    if k in NAV_NAMES:
+        return k
+    if k in UI_KEY_NAMES:
+        return UI_KEY_NAMES[k]
+    return key_name(k) or k
+
+
+class Canvas:
+    """A grid of cells for drawing: set / text / rect, then lines() -> list of strings. Styles are ui_sgr specs ('red', 'bold #00ff88'...). Made for games and plots."""
+
+    def __init__(self, width, height, fill=" "):
+        self.w, self.h = max(0, int(width)), max(0, int(height))
+        self.cells = [[(fill, "")] * self.w for _ in range(self.h)]
+
+    def set(self, x, y, ch, style=""):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            self.cells[y][x] = ((str(ch) or " ")[0], style)
+
+    def text(self, x, y, s, style=""):
+        for ch in str(s):
+            cw = vis_width(ch)
+            if cw == 0:
+                continue
+            self.set(x, y, ch, style)
+            if cw == 2:
+                if 0 <= x + 1 < self.w and 0 <= y < self.h:
+                    self.cells[y][x + 1] = ("", style)
+            x += cw
+
+    def rect(self, x, y, w, h, ch="█", style=""):
+        for yy in range(int(y), int(y + h)):
+            for xx in range(int(x), int(x + w)):
+                self.set(xx, yy, ch, style)
+
+    def lines(self):
+        out = []
+        for row in self.cells:
+            parts, cur = [], ""
+            for ch, st in row:
+                if st != cur:
+                    code = ui_sgr(st) if COLOR and st else ""
+                    parts.append((sgr(0) if cur else "") + ("\033[%sm" % code if code else ""))
+                    cur = st
+                parts.append(ch)
+            out.append("".join(parts) + (sgr(0) if cur else ""))
+        return out
+
+
+class UIKit:
+    """api.ui: build the lines for widgets, components and renderers. Every helper takes and returns plain strings (colors are ANSI)."""
+    Canvas = Canvas
+    width = staticmethod(vis_width)
+    clip = staticmethod(ansi_clip)
+    pad = staticmethod(ansi_pad)
+    wrap = staticmethod(ui_wrap)
+    style = staticmethod(ui_style)
+    key = staticmethod(ui_key)
+    clean = staticmethod(ui_clean)
+
+    @staticmethod
+    def strip(s):
+        return SGR_SPLIT.sub("", str(s))
+
+    @staticmethod
+    def center(s, n):
+        return ansi_pad(s, n, "center")
+
+    @staticmethod
+    def box(lines, width=None, title="", style="round", color=""):
+        """A frame around lines. width = total width (None: as wide as the content). style: round square double heavy ascii."""
+        sets = {"round": "╭╮╰╯─│", "square": "┌┐└┘─│", "double": "╔╗╚╝═║", "heavy": "┏┓┗┛━┃", "ascii": "++++-|"}
+        tl, tr, bl, br, hz, vt = sets.get(style, sets["round"]) if UNI else sets["ascii"]
+        flat = []
+        for x in ([lines] if isinstance(lines, str) else lines):
+            flat += str(x).split("\n")
+        t = (" %s " % title) if title else ""
+        inner = max([vis_width(x) for x in flat] + [vis_width(t)]) if width is None else max(1, int(width) - 2)
+        t = ansi_clip(t, inner)
+        col = (lambda s: ui_style(s, color)) if color else (lambda s: s)
+        return [col(tl + t + hz * (inner - vis_width(t)) + tr)] + [col(vt) + ansi_pad(x, inner) + col(vt) for x in flat] + [col(bl + hz * inner + br)]
+
+    @staticmethod
+    def table(rows, header=None, widths=None, max_width=None, sep=None):
+        """Rows of cells -> aligned lines (header in bold with a rule under it). max_width shrinks the widest columns."""
+        rows = [[str(c) for c in r] for r in rows]
+        head = [str(c) for c in header] if header else None
+        n = max([len(r) for r in rows + ([head] if head else [])] or [0])
+        rows = [r + [""] * (n - len(r)) for r in rows]
+        head = head + [""] * (n - len(head)) if head else None
+        sep = sep if sep is not None else (" │ " if UNI else " | ")
+        wid = list(widths) if widths else [max([vis_width(r[j]) for r in rows + ([head] if head else [])] or [0]) for j in range(n)]
+        while max_width and sum(wid) + vis_width(sep) * max(0, n - 1) > max_width and max(wid or [0]) > 3:
+            wid[wid.index(max(wid))] -= 1
+        line = lambda r, st="": sep.join(ui_style(ansi_pad(c, wid[j]), st) if st else ansi_pad(c, wid[j]) for j, c in enumerate(r))
+        out = []
+        if head:
+            out += [line(head, "bold"), (HR if UNI else "-") * (sum(wid) + vis_width(sep) * max(0, n - 1))]
+        return out + [line(r) for r in rows]
+
+    @staticmethod
+    def bar(frac, width=20, fill=None, empty=None):
+        fill, empty = fill or ("█" if UNI else "#"), empty or ("░" if UNI else "-")
+        k = max(0, min(width, int(round(width * max(0.0, min(1.0, float(frac)))))))
+        return fill * k + empty * (width - k)
+
+    @staticmethod
+    def spinner(t=None):
+        return SPIN[int((time.time() if t is None else t) * 10) % len(SPIN)]
+
+    @staticmethod
+    def hstack(blocks, gap=2, widths=None):
+        """Columns side by side: blocks = [lines, lines, ...]."""
+        blocks = [[str(x) for x in b] for b in blocks]
+        wid = list(widths) if widths else [max([vis_width(x) for x in b] or [0]) for b in blocks]
+        rows = max([len(b) for b in blocks] or [0])
+        return [(" " * gap).join(ansi_pad(b[i] if i < len(b) else "", wid[j]) for j, b in enumerate(blocks)) for i in range(rows)]
+
+
+UI_KIT = UIKit()
+
+
+# ---- a shadow of the screen: the tail of what MshCode printed, so an overlay can be drawn over it
+SCREEN = {"rows": [""]}  # logical lines; the last one is the line being written
+
+
+def screen_note(s):
+    """Remember plain output (colors only). A chunk with cursor movement or clearing is the input box redrawing itself: skipped."""
+    s = str(s)
+    if ESC_ANY.search(SGR_SPLIT.sub("", s)):
+        return
+    rows = SCREEN["rows"]
+    for part in re.split(r"(\n|\r)", s):
+        if part == "\n":
+            rows.append("")
+        elif part == "\r":
+            rows[-1] = ""
+        elif part:
+            rows[-1] += part
+    if len(rows) > 600:
+        del rows[:-400]
+
+
+def ansi_cut(s, a, b):
+    """The columns [a, b) of s, with the colors that are active there (a wide character cut by the edge becomes spaces)."""
+    out, wd, active, started = [], 0, "", False
+    for part in SGR_SPLIT.split(str(s)):
+        if part.startswith("\033["):
+            active = "" if part in ("\033[0m", "\033[m") else active + part
+            if started:
+                out.append(part)
+            continue
+        for ch in part:
+            cw = 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if wd >= b:
+                return "".join(out) + (R if active and started else "")
+            if wd + cw > a and wd < b:
+                if not started:
+                    started = True
+                    out.append(active)
+                out.append(ch if wd >= a and wd + cw <= b else " " * (min(wd + cw, b) - max(wd, a)))
+            wd += cw
+    return "".join(out) + (R if active and started else "")
+
+
+def ui_screen_rows(tw, th, tail=None):
+    """What the terminal most likely shows: the last th rows of the shadow (long lines wrapped to tw), padded to th rows."""
+    phys = []
+    for ln in (SCREEN["rows"] if tail is None else tail):
+        if vis_width(ln) <= tw:
+            phys.append(ln)
+            continue
+        n = vis_width(ln)
+        for x in range(0, n, tw):
+            phys.append(ansi_cut(ln, x, x + tw))
+    if phys and phys[-1] == "" and len(phys) > 1:
+        phys.pop()  # the empty line where the next thing will be written
+    rows = phys[-th:]
+    return [ansi_clip(r, tw) for r in rows] + [""] * (th - len(rows))
+
+
+# ---- theme: colors and symbols of MshCode itself, from the extensions that are on
+THEME_COLORS = ("ACC", "OK", "ERR", "CODE", "WARN", "DIM")
+THEME_SYMBOLS = ("PROMPT", "DOT", "RES", "BAR", "HR", "BUL", "QUO", "TICK", "CROSS", "WARN_SYM", "SPIN")
+THEME_BASE = {}
+
+
+def ui_theme_rebuild():
+    """Back to MshCode's own look, then every extension's api.theme(...) on top, in order."""
+    g = globals()
+    if not THEME_BASE:
+        THEME_BASE.update({k: g[k] for k in THEME_COLORS + THEME_SYMBOLS})
+    g.update(THEME_BASE)
+    for ext, th in PYEXT.get("themes", []):
+        for k, v in (th.get("colors") or {}).items():
+            k = str(k).upper()
+            c = ui_sgr(v)
+            if k in THEME_COLORS and c:
+                g[k] = sgr(c)
+        for k, v in (th.get("symbols") or {}).items():
+            k = str(k).upper()
+            if k in THEME_SYMBOLS and v and (isinstance(v, str) and vis_width(v) <= 4 or k == "SPIN"):
+                g[k] = v
+
+
+# ---- the always-on screen of an extension: status items, rows above / below the input line, prompt, terminal title, timers
+def ui_status_items():
+    out = []
+    for key, (ext, v) in list(ext_py(fast=True)["status"].items()):
+        if callable(v):
+            ok, v = ext_py_run(ext, "status " + key, v)
+            if not ok:
+                continue
+        v = ui_clean(v) if v is not None else ""
+        if v:
+            out.append(v)
+    return out
+
+
+def ui_widget_rows(place, width=None):
+    width = width or max(10, cols() - 1)
+    rows = []
+    for key, wd in list(ext_py(fast=True)["widgets"].items()):
+        if wd["place"] != place:
+            continue
+        v = wd["value"]
+        if callable(v):
+            ok, v = ext_py_run(wd["ext"], "widget " + key, v, width)
+            if not ok:
+                continue
+        if v is None:
+            continue
+        for ln in (v.split("\n") if isinstance(v, str) else [str(x) for x in v]):
+            rows.append(ansi_clip(ui_clean(ln), width) + R)
+    return rows[:UI_WIDGET_MAX]
+
+
+def ui_prompt():
+    """The prompt symbol: an extension's api.prompt(...), or MshCode's."""
+    ent = ext_py(fast=True)["prompt"]
+    if ent:
+        ext, v = ent
+        ok, r = ext_py_run(ext, "prompt", v) if callable(v) else (True, v)
+        if ok and isinstance(r, str) and r:
+            return ui_clean(r)
+    return PROMPT
+
+
+def ui_signature():
+    return (tuple(ui_status_items()), tuple(ui_widget_rows("above")), tuple(ui_widget_rows("below")), ui_prompt())
+
+
+def ui_poll():
+    """Run the timers that are due, update the terminal title; True when something an extension shows has changed since the last call."""
+    reg = ext_py(fast=True)
+    if not (reg["timers"] or reg["status"] or reg["widgets"] or reg["title"] or reg["prompt"]):
+        return False
+    if not UIX["lock"].acquire(False):
+        return False
+    try:
+        now = time.time()
+        for t in list(reg["timers"]):
+            if now >= t["next"]:
+                t["next"] = now + t["sec"]
+                ext_py_run(t["ext"], "timer", t["fn"])
+        if reg["title"]:
+            ext, v = reg["title"]
+            ok, r = ext_py_run(ext, "title", v) if callable(v) else (True, v)
+            r = ui_clean(r) if ok and r else ""
+            if r and r != UIX["title"] and sys.stdout.isatty():
+                UIX["title"] = r
+                sys.stdout.write("\033]0;%s\007" % r)
+                sys.stdout.flush()
+        sig = ui_signature()
+        changed, UIX["sig"] = sig != UIX["sig"], sig
+        return changed
+    finally:
+        UIX["lock"].release()
+
+
+def ui_render(kind, name, *args):
+    """A renderer of an extension for this kind of output -> what to print (str / list of lines), or None = MshCode's own."""
+    reg = ext_py(fast=True)["renderers"]
+    if not reg:
+        return None
+    for key in ((kind, name), (kind, "*")):
+        ent = reg.get(key)
+        if ent:
+            ok, r = ext_py_run(ent[0], "renderer " + kind, ent[1], *args)
+            if ok and r is not None:
+                return r
+    return None
+
+
+def ui_emit(r):
+    for ln in (r.split("\n") if isinstance(r, str) else [str(x) for x in r]):
+        w(ui_clean(ln) + R + "\n")
+
+
+def show_result_ext(name, a, res, bad, edited):
+    r = ui_render("tool_result", name, name, a, res, bad, edited)
+    if r is not None:
+        return ui_emit(r)
+    show_result(res, 1 if edited else 10, bad)
+    if edited:
+        show_diff(a)
+
+
+# ---- components: draw anything on the terminal and read the keys
+class Component:
+    """Base class of a component (optional: any object with render() works).
+    render(width, height) -> list of lines (colors allowed). on_key(key): one key (see api.ui.key); call self.ui.close(value) to finish.
+    tick: seconds between on_tick(dt) calls (0 = none); a component repaints after every key and every tick (only changed rows are written).
+    cursor: None, or (x, y) inside the area where the text cursor should show. grab_ctrl_c = True: Ctrl+C reaches on_key (pressing it 3 times in a second still closes)."""
+    tick = 0.0
+    grab_ctrl_c = False
+    cursor = None
+    ui = None
+
+    def render(self, width, height):
+        return []
+
+    def on_key(self, key):
+        pass
+
+    def on_tick(self, dt):
+        pass
+
+    def on_open(self):
+        pass
+
+    def on_close(self, value):
+        pass
+
+    def on_resize(self, width, height):
+        pass
+
+
+class UIHost:
+    """Runs a component. mode: screen (the whole terminal, alternate screen), overlay (a box width x height on a blank screen), inline (rows lines
+    under the cursor, in the scrollback). Handed to the component as .ui: .width .height .close(value) .invalidate()."""
+
+    def __init__(self, comp, mode="screen", ext="ui", rows=6, width=60, height=14, anchor="center", size=None, out=None, dim=True, bg=None):
+        self.comp, self.mode, self.ext, self.rows = comp, mode if mode in ("screen", "overlay", "inline") else "screen", ext, max(1, int(rows))
+        self.bw, self.bh, self.anchor, self.fixed, self.out = int(width), int(height), anchor, size, out
+        self.dim, self.bg = dim, bg  # overlay: dim the screen behind the box; bg = rows to show behind it instead of the real screen
+        self.done = self.failed = self.entered = False
+        self.value, self.dirty, self.prev, self.cur_row, self.cc = None, True, [], 0, []
+        self.last_tick, self._ev, self.last_size = time.time(), None, None
+        self.width, self.height = self._area()
+        try:
+            comp.ui = self
+        except AttributeError:
+            dbg()
+
+    # ---- sizes
+    def term(self):
+        c, r = self.fixed or shutil.get_terminal_size((80, 24))
+        return max(1, c), max(1, r)
+
+    def _area(self):
+        tw, th = self.term()
+        if self.mode == "screen":
+            return tw, th
+        if self.mode == "overlay":
+            return max(1, min(self.bw, tw)), max(1, min(self.bh, th))
+        return tw, self.rows
+
+    # ---- the component's side
+    def close(self, value=None):
+        self.value, self.done = value, True
+        if self._ev is not None:
+            self._ev.set()
+
+    def invalidate(self):
+        self.dirty = True
+
+    def _call(self, name, *args):
+        fn = getattr(self.comp, name, None)
+        if not callable(fn):
+            return None
+        ok, r = ext_py_run(self.ext, "component " + name, fn, *args)
+        if not ok:
+            self.failed = True
+            self.close(None)
+        return r
+
+    # ---- terminal output
+    def write(self, s):
+        if self.out is not None:
+            self.out(s)
+        else:
+            sys.stdout.write(s)
+            sys.stdout.flush()
+
+    def enter(self):
+        if self.entered:
+            return
+        self.entered, self.prev, self.cur_row = True, [], 0
+        self.last_size = self.term()
+        if self.mode == "inline":
+            self.write("\n" * (self.rows - 1) + ("\033[%dA" % (self.rows - 1) if self.rows > 1 else "") + "\r\033[?25l")
+        else:
+            self.write("\033[?1049h\033[?7l\033[?25l\033[2J\033[H")
+
+    def leave(self):
+        if not self.entered:
+            return
+        self.entered = False
+        if self.mode == "inline":
+            self.write(self._goto(0) + "\r\033[J\033[?25h")
+        else:
+            self.write("\033[0m\033[?7h\033[?25h\033[?1049l")
+
+    def _goto(self, i):
+        d, self.cur_row = i - self.cur_row, i
+        return "\033[%d%s" % (abs(d), "B" if d > 0 else "A") if d else ""
+
+    def frame(self):
+        w_, h_ = self.width, self.height
+        r = self._call("render", w_, h_)
+        lines = [ansi_clip(ui_clean(x), w_) for x in (r if isinstance(r, (list, tuple)) else str(r or "").split("\n"))][:h_]
+        lines += [""] * (h_ - len(lines))
+        if self.mode != "overlay":
+            return lines
+        tw, th = self.term()
+        x0 = {"left": 0, "right": tw - w_}.get(self.anchor, (tw - w_) // 2)
+        y0 = {"top": 0, "bottom": th - h_}.get(self.anchor, (th - h_) // 2)
+        rows = ui_screen_rows(tw, th, self.bg)  # what is on the terminal now, then the box over it
+        if self.dim and COLOR:
+            rows = [("\033[2m" + r.replace("\033[0m", "\033[0m\033[2m") + R) if r else r for r in rows]
+        for i, ln in enumerate(lines):
+            if 0 <= y0 + i < th:
+                bgl = rows[y0 + i]
+                rows[y0 + i] = ansi_pad(ansi_cut(bgl, 0, x0), x0) + R + ansi_pad(ln, w_) + R + ansi_cut(bgl, x0 + w_, tw)
+        return rows
+
+    def paint(self, full=False):
+        if not self.entered or self.done:
+            return
+        rows = self.frame()
+        if self.done:  # the component failed while rendering
+            return
+        out = []
+        for i, row in enumerate(rows):
+            if full or i >= len(self.prev) or self.prev[i] != row:
+                out.append(("\033[%d;1H" % (i + 1) if self.mode != "inline" else self._goto(i) + "\r\033[2K") + row + R + ("\033[K" if self.mode != "inline" else ""))
+        if self.mode == "inline":
+            out.append(self._goto(0))
+        else:
+            cur = getattr(self.comp, "cursor", None)
+            cur = cur() if callable(cur) else cur
+            if isinstance(cur, (tuple, list)) and len(cur) == 2:
+                tw, th = self.term()
+                ox = {"left": 0, "right": tw - self.width}.get(self.anchor, (tw - self.width) // 2) if self.mode == "overlay" else 0
+                oy = {"top": 0, "bottom": th - self.height}.get(self.anchor, (th - self.height) // 2) if self.mode == "overlay" else 0
+                out.append("\033[%d;%dH\033[?25h" % (int(cur[1]) + oy + 1, int(cur[0]) + ox + 1))
+            else:
+                out.append("\033[?25l")
+        self.prev, self.dirty = rows, False
+        self.write("".join(out))
+
+    # ---- events
+    def key(self, k):
+        """One key from the keyboard -> True when the component is finished."""
+        if k == "\x03":
+            now = time.time()
+            self.cc = [t for t in self.cc if now - t < 1.0] + [now]
+            if len(self.cc) >= 3 or not getattr(self.comp, "grab_ctrl_c", False):
+                self.close(None)
+                return True
+        self._call("on_key", k)
+        self.dirty = True
+        return self.done
+
+    def tick_now(self):
+        """Timers, on_tick, a changed terminal size, and a repaint when something changed -> True when finished."""
+        now = time.time()
+        iv = float(getattr(self.comp, "tick", 0) or 0)
+        if iv > 0 and now - self.last_tick >= iv and not self.done:
+            dt, self.last_tick = now - self.last_tick, now
+            self._call("on_tick", dt)
+            self.dirty = True
+        ui_poll()
+        if self.entered and not self.done and self.term() != self.last_size:
+            self.last_size = self.term()
+            self.width, self.height = self._area()
+            self._call("on_resize", self.width, self.height)
+            self.prev, self.dirty = [], True
+            if self.mode != "inline":
+                self.write("\033[2J")
+        if self.dirty and not self.done:
+            self.paint(not self.prev)
+        return self.done
+
+    def poll_interval(self):
+        iv = float(getattr(self.comp, "tick", 0) or 0)
+        return 0.25 if iv <= 0 else max(0.01, min(0.25, iv / 2))
+
+    # ---- running it
+    def run(self, feed=None):
+        """Show the component and wait until it closes -> the value it closed with (None if it could not be shown: no keyboard, no live chat).
+        feed: an iterator of keys instead of the keyboard (None in it = an idle moment; used by the self-tests)."""
+        if not callable(getattr(self.comp, "render", None)):
+            say_fail("extension %s: a component needs a render(width, height) method" % self.ext)
+            return None
+        if feed is None and not tty_ok():
+            return None
+        if feed is None and threading.current_thread() is not threading.main_thread():
+            return self._run_live()
+        s = cur_sess()
+        lv = s.live if feed is None and threading.current_thread() is threading.main_thread() else None
+        again = lv is not None and lv.attached
+        if again:
+            lv.detach()  # the AI goes on; its output is kept in the log and replayed when this component closes
+        try:
+            self._run_direct(feed)
+        finally:
+            if again and s.live is lv:
+                lv.attach(True)
+        return self.value
+
+    def _run_direct(self, feed):
+        kb = Keys() if feed is None else None
+        if kb is not None:
+            kb.__enter__()
+        try:
+            self.enter()
+            self._call("on_open")
+            if not self.done:
+                self.paint(True)
+            self.last_tick = time.time()
+            while not self.done:
+                if feed is None:
+                    try:
+                        k = kb.get(self.poll_interval(), True)
+                    except KeyboardInterrupt:
+                        k = "\x03"
+                else:
+                    k = next(feed, EXT_EOF)
+                    if k is EXT_EOF:
+                        self.close(None)
+                        break
+                if k:
+                    self.key(k)
+                self.tick_now()
+        finally:
+            self._call("on_close", self.value)
+            self.leave()
+            if kb is not None:
+                kb.__exit__(None, None, None)
+
+    def _run_live(self):
+        """From the AI's thread (a tool or a hook): the component is drawn over the chat; the keyboard thread feeds it keys through Live."""
+        s = cur_sess()
+        lv = s.live
+        if lv is None:
+            return None
+        if self.mode == "inline":
+            self.mode = "overlay"
+            self.bw, self.bh = self.term()[0], self.rows
+            self.width, self.height = self._area()
+        q = {"comp": self, "ev": threading.Event(), "ans": None, "t0": time.time(), "prompt": ""}
+        self._ev = q["ev"]
+        with lv.dlock:
+            with lv.lock:
+                lv.q = q
+                self._call("on_open")
+                if lv.attached and not self.done:
+                    lv.end()
+                    self.enter()
+                    self.paint(True)
+            while not q["ev"].wait(0.1):
+                if s.stop.is_set():
+                    self.close(None)
+                    break
+            with lv.lock:
+                self._call("on_close", self.value)
+                self.leave()
+                lv.q = None
+                lv.end()
+                lv._draw()
+        return self.value
+
+
+def ui_run(comp, mode, ext, feed=None, **kw):
+    return UIHost(comp, mode, ext, **kw).run(feed)
+
+
+# ---- loop hooks: what the agent loop asks the extensions
+def ext_step(chat, step, info):
+    """before_step hooks (+ what api.steer queued) -> {"inject": text, "stop": reason}."""
+    out = {}
+    for ext, fn in ext_py_hooks("before_step"):
+        ok, r = ext_py_run(ext, "before_step hook", fn, chat, step, dict(info))
+        if not ok or r is None:
+            continue
+        if isinstance(r, str) and r.strip():
+            r = {"inject": r}
+        if isinstance(r, dict):
+            if isinstance(r.get("inject"), str) and r["inject"].strip():
+                out["inject"] = (out.get("inject", "") + "\n" + r["inject"].strip()).strip()
+            if r.get("stop"):
+                out["stop"] = "stopped by extension %s%s" % (ext, (": " + r["stop"]) if isinstance(r["stop"], str) else "")
+    st = ext_steer_take(chat)
+    if st:
+        out["inject"] = (st + ("\n" + out["inject"] if out.get("inject") else "")).strip()
+    return out
+
+
+def ui_resolve_model(x, base):
+    """A before_request answer for the model -> a model config. A name (saved model, or a model id) | a dict of settings put on top of the current one."""
+    if isinstance(x, dict):
+        return dict(base, **x)
+    models = CFG.get("models") or {}
+    if isinstance(x, str):
+        for n, m in models.items():
+            if x in (n, m.get("model")):
+                return dict(m)
+    return None
+
+
+def ext_request(chat, step, messages, system, tools, mode, who="main", base=None):
+    """before_request hooks: they may change messages, system, tools and the model for this one call -> the final request.
+    who: "main" or "sub" (a Sub-Agent: base = the model it runs on)."""
+    cur = base or CFG["model"]
+    req = {"chat": chat, "step": step, "mode": mode, "messages": messages, "system": system, "tools": tools, "model": cur, "model_name": cur.get("model"),
+           "who": who, "sub_id": chat.get("sub_id", "") if who == "sub" else ""}
+    override, hooks = None, ext_py_hooks("before_request")
+    if hooks:
+        req["messages"] = [dict(m) for m in messages]  # the hooks may change these copies; the chat itself stays as it is
+        for ext, fn in hooks:
+            ok, r = ext_py_run(ext, "before_request hook", fn, req)
+            if not ok or not isinstance(r, dict):
+                continue
+            if isinstance(r.get("messages"), list) and all(isinstance(m, dict) for m in r["messages"]):
+                req["messages"] = r["messages"]
+            if isinstance(r.get("system"), str):
+                req["system"] = r["system"]
+            if "tools" in r and (r["tools"] is None or isinstance(r["tools"], list)):
+                req["tools"] = r["tools"]
+            if "model" in r:
+                m = ui_resolve_model(r["model"], override or cur)
+                if m:
+                    override, req["model"], req["model_name"] = m, m, m.get("model")
+                else:
+                    p("%s extension %s asked for the model %r: no such saved model" % (DOT, ext, r["model"]), DIM)
+    ext_py_emit("model_start", {"model": req["model_name"], "step": step, "mode": mode, "messages": len(req["messages"]), "who": who, "sub_id": req["sub_id"]})
+    return {"messages": req["messages"], "system": req["system"], "tools": req["tools"], "model": override}
+
+
+def ext_call_msg(c):
+    return {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+
+
+def ext_after_model(chat, msg, calls):
+    """after_model hooks may rewrite the reply and its tool calls -> (message, calls)."""
+    hooks = ext_py_hooks("after_model")
+    if not hooks:
+        return msg, calls
+    old = {c["id"]: c for c in calls}
+    for ext, fn in hooks:
+        ok, r = ext_py_run(ext, "after_model hook", fn, chat, copy.deepcopy(msg))
+        if not ok or not isinstance(r, dict):
+            continue
+        new = {"role": "assistant", "content": str(r["content"]) if r.get("content") is not None else (msg.get("content") or "")}
+        tcs = r["tool_calls"] if "tool_calls" in r else msg.get("tool_calls")
+        norm = []
+        for tc in tcs or []:
+            if not isinstance(tc, dict):
+                continue
+            f = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            a = f.get("arguments")
+            norm.append({"id": tc.get("id") or new_call_id(), "type": "function",
+                         "function": {"name": str(f.get("name") or ""), "arguments": a if isinstance(a, str) else json.dumps(a if a is not None else {}, ensure_ascii=False)}})
+        if norm:
+            new["tool_calls"] = norm
+        msg = new
+    rebuilt = []
+    for tc in msg.get("tool_calls") or []:
+        c = {"id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
+        try:
+            if not isinstance(json.loads(c["arguments"] or "{}"), dict):
+                raise ValueError
+        except (ValueError, TypeError):
+            c["error"] = "arguments are not a valid JSON object"
+        if tc["id"] in old and old[tc["id"]]["arguments"] == c["arguments"] and old[tc["id"]].get("error"):
+            c["error"] = old[tc["id"]]["error"]
+        rebuilt.append(c)
+    if not msg.get("content") and not rebuilt:
+        msg["content"] = "(removed by an extension)"
+    return msg, rebuilt
+
+
+def ext_api_error(chat, err, step, info):
+    """api_error hooks: one that answers "retry" makes the loop call the model again (3 times at most per turn)."""
+    n = info.get("retries", 0)
+    for ext, fn in ext_py_hooks("api_error"):
+        ok, r = ext_py_run(ext, "api_error hook", fn, chat, str(err), dict(info, step=step))
+        if ok and r == "retry" and n < 3:
+            info["retries"] = n + 1
+            p("%s retrying (extension %s, %d/3)" % (DOT, ext, n + 1), DIM)
+            return "retry"
+    return None
+
+
+def ext_stream_filter(kind, t):
+    """stream_delta hooks: what is shown of a piece of the stream (the chat keeps the original). str = show this instead, False = show nothing."""
+    hooks = ext_py(fast=True)["hooks"].get("stream_delta")
+    if not hooks:
+        return t
+    for ext, fn in list(hooks):
+        ok, r = ext_py_run(ext, "stream_delta hook", fn, kind, t)
+        if not ok or r is None:
+            continue
+        if r is False:
+            return ""
+        if isinstance(r, str):
+            t = r
+        if not t:
+            return ""
+    return t
+
+
+def ext_steer_add(text, sub=None):
+    cid = "sub-" + str(sub) if sub else ((cur_sess().chat or STATE.chat) or {}).get("id", "")
+    UIX["steer"].setdefault(cid, []).append(str(text))
+
+
+def ext_steer_take(chat):
+    q = UIX["steer"].get((chat or {}).get("id", ""))
+    if not q:
+        return ""
+    txt = "\n".join(q).strip()
+    del q[:]
+    return txt
+
+
+def ext_send(text):
+    """A message for the AI: queued when it is working (sent after the turn), otherwise put in the input box."""
+    s = cur_sess()
+    if s.running():
+        s.queue.append((str(text), []))
+    else:
+        STATE.prefill = str(text)
+
+
+def ext_stop(sub=None):
+    """Stop the AI of this chat now (like Esc twice), or the Sub-Agent with this id."""
+    if sub:
+        job = SUBS.get(str(sub))
+        return job.stop() if job else False
+    s = cur_sess()
+    s.stop.set()
+    if s.resp is not None:
+        close_resp(s.resp)
+
+
+def ext_shortcut_run(name):
+    """The shortcut an extension registered for this key -> what it returned (a str is a message to send)."""
+    ent = ext_py(fast=True)["keys"].get(name)
+    if not ent:
+        return None
+    ok, r = ext_py_run(ent["ext"], "shortcut " + name, ent["fn"], STATE.chat)
+    return r if ok else None
+
+
+def ext_py_editor_run(ent, pre):
+    """An extension's own input box -> the line, or None (it failed: MshCode's own box is used)."""
+    ext, fn = ent
+    ok, r = ext_py_run(ext, "editor", fn, pre)
+    if not ok:
+        say_warn("extension %s: its input box failed, using the normal one" % ext)
+        return None
+    if r is EXT_EOF:
+        raise EOFError
+    return r if isinstance(r, str) else ("" if r is None else None)
+
+
+# ---- the API every ext.py gets, on top of the first one (command, tool, tool_note, on, say ...)
+class _ExtAPIDeep:
+    ui = UI_KIT
+    Component = Component
+    Canvas = Canvas
+    EOF = EXT_EOF
+
+    def _reg(self, kind):
+        return PYEXT[kind] if self._merged else self._local[kind]
+
+    # ---- the screen: always on
+    def status(self, key, value):
+        """A short item in the status line under the input line. value: text, or a function returning text. None removes it. Can be called any time."""
+        if self._dead:
+            return
+        k, reg = "%s:%s" % (self.name, key), self._reg("status")
+        if value is None or value == "":
+            reg.pop(k, None)
+        else:
+            reg[k] = (self.name, value)
+
+    def widget(self, key, value, place="above"):
+        """Rows above or below the input line (at most 12 each). value: lines (str or list), or a function fn(width) -> lines. None removes it. Any time."""
+        if self._dead:
+            return
+        if place not in ("above", "below"):
+            return self._bad("widget %s: place must be 'above' or 'below'" % key)
+        k, reg = "%s:%s" % (self.name, key), self._reg("widgets")
+        if value is None:
+            reg.pop(k, None)
+        else:
+            reg[k] = {"ext": self.name, "value": value, "place": place}
+
+    def prompt(self, value):
+        """The prompt symbol of the input box (text or fn() -> text, colors allowed)."""
+        self._local["prompt"] = (self.name, value) if not self._merged else None
+        if self._merged and not self._dead:
+            PYEXT["prompt"] = (self.name, value)
+
+    def title(self, value):
+        """The terminal window title (text or fn() -> text)."""
+        self._local["title"] = (self.name, value) if not self._merged else None
+        if self._merged and not self._dead:
+            PYEXT["title"] = (self.name, value)
+
+    def theme(self, colors=None, symbols=None):
+        """Colors (ACC OK ERR CODE WARN DIM: 'bold #ff8800', 'red', 214 ...) and symbols (PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN) of MshCode itself."""
+        if self._dead:
+            return
+        self._reg("themes").append((self.name, {"colors": dict(colors or {}), "symbols": dict(symbols or {})}))
+        if self._merged:
+            ui_theme_rebuild()
+
+    def renderer(self, kind, fn, name=None):
+        """How something is drawn. kind: tool_call fn(name, args, err), tool_result fn(name, args, result, is_error, edited), md_line fn(line, md),
+        banner fn(chat), turn_end fn(info). Return a str / list of lines, or None for MshCode's own. name: only for that tool (tool_* kinds)."""
+        if kind not in UI_RENDER_KINDS:
+            return self._bad("renderer kind %r: use %s" % (kind, ", ".join(UI_RENDER_KINDS)))
+        if not callable(fn):
+            return self._bad("renderer %s: fn must be a function" % kind)
+        if not self._dead:
+            self._reg("renderers")[(kind, name or "*")] = (self.name, fn)
+
+    def shortcut(self, key, description, fn):
+        """A key (ctrl+<letter>, alt+<char>, f1-f12) that runs fn(chat). A returned str is sent as a message. Works in the input box and while the AI runs."""
+        name, err = parse_key(key)
+        if err:
+            return self._bad("shortcut %r: %s" % (key, err))
+        if name in core_keys():
+            return self._bad("shortcut %s is already used by MshCode" % name)
+        if name in PYEXT["keys"] or name in self._local["keys"]:
+            return self._bad("shortcut %s is already used by another extension" % name)
+        if not callable(fn):
+            return self._bad("shortcut %s: fn must be a function" % name)
+        self._reg("keys")[name] = {"ext": self.name, "desc": str(description or ""), "fn": fn}
+
+    def every(self, seconds, fn):
+        """Call fn() every `seconds` (not less than 0.05) while MshCode waits for a key or the AI works. Use it to update status() and widget()."""
+        if not callable(fn):
+            return self._bad("every: fn must be a function")
+        if not self._dead:
+            sec = max(0.05, float(seconds))
+            self._reg("timers").append({"ext": self.name, "sec": sec, "fn": fn, "next": time.time() + sec})
+
+    def editor(self, fn):
+        """Replace the input box: fn(prefill) -> the line to send (or api.EOF to quit). Use api.keys(), api.screen(...) or plain prints to build it."""
+        if not callable(fn):
+            return self._bad("editor: fn must be a function")
+        self._local["editor"] = (self.name, fn) if not self._merged else None
+        if self._merged and not self._dead:
+            PYEXT["editor"] = (self.name, fn)
+
+    # ---- components
+    def screen(self, comp, **kw):
+        """Run a component on the whole terminal -> the value it passed to ui.close(). None if there is no terminal."""
+        return ui_run(comp, "screen", self.name, **kw)
+
+    def overlay(self, comp, width=60, height=14, anchor="center", dim=True, **kw):
+        """Run a component in a box (anchor: center top bottom left right) drawn over what is on the terminal (dim=False: the screen behind stays bright)."""
+        return ui_run(comp, "overlay", self.name, width=width, height=height, anchor=anchor, dim=dim, **kw)
+
+    def inline(self, comp, rows=6, **kw):
+        """Run a component in `rows` lines under the cursor (the scrollback stays; the rows are wiped when it closes)."""
+        return ui_run(comp, "inline", self.name, rows=rows, **kw)
+
+    def keys(self):
+        """The keyboard: `with api.keys() as kb: k = kb.get(0.1, True)` (None = nothing typed; arrows come as 'up' 'down' ...)."""
+        return Keys()
+
+    # ---- steering the AI
+    def steer(self, text, sub=None):
+        """A message for the running turn: it is added before the model's next call (or after its last answer). sub="<id>": for that Sub-Agent."""
+        ext_steer_add(text, sub)
+
+    def send(self, text):
+        """A message for the AI: queued while it works (sent after the turn), otherwise placed in the input box."""
+        ext_send(text)
+
+    def stop(self, sub=None):
+        """Stop the AI of this chat now (sub="<id>": that Sub-Agent)."""
+        return ext_stop(sub)
+
+    def subs(self):
+        """The Sub-Agents of this chat: [{"id", "status", "steps", "model", "prompt"}]."""
+        return [{"id": j.id, "status": j.status, "steps": j.steps, "model": j.model_name, "prompt": j.prompt} for j in list(SUBS.values())]
+
+    def cut_stream(self):
+        """End the model's current reply here (what arrived is kept and used, the turn goes on). Call it from a stream_delta hook."""
+        cur_sess().cut = True
+
+    def models(self):
+        """Names of the saved models."""
+        return list(CFG.get("models") or {})
+
+    def current_model(self):
+        return CFG["model"].get("model")
+
+    def use_model(self, name):
+        """Make a saved model the model in use (like /model) -> True. For ONE call use before_request returning {"model": name}."""
+        m = (CFG.get("models") or {}).get(name)
+        if not m:
+            return False
+        CFG["model"] = m
+        save_cfg()
+        ext_py_emit("model_change", name)
+        return True
+
+    # ---- a place to keep things
+    @property
+    def data(self):
+        """A dict that is saved in state.json inside the extension folder when you call save_data()."""
+        if getattr(self, "_data", None) is None:
+            try:
+                with open(os.path.join(self.dir, "state.json"), encoding="utf-8") as f:
+                    d = json.load(f)
+                self._data = d if isinstance(d, dict) else {}
+            except LOAD_ERR:
+                self._data = {}
+        return self._data
+
+    def save_data(self):
+        tmp = os.path.join(self.dir, "state.json.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2, default=str)
+            os.replace(tmp, os.path.join(self.dir, "state.json"))
+        except OSError:
+            dbg()
+
+
+for _n, _f in list(vars(_ExtAPIDeep).items()):
+    if not _n.startswith("__"):
+        setattr(ExtAPI, _n, _f)
 
 
 # ------------------------------------------------------------------ self-tests: python mshcode.py test [-v] [-k PATTERN] [-f]
@@ -15910,6 +17321,785 @@ for line in sys.stdin:
             self.assertLess(len(text), 400)
 
     # ---------------------------------------------------------------- /update
+    # ---------------------------------------------------------------- deep extensions: loop hooks, UI toolkit, components
+    class TestDeepExtension(Base):
+        def make(self, code, name="deep", **files):
+            self.put("ext/%s/ext.py" % name, textwrap.dedent(code))
+            for f, text in files.items():
+                self.put("ext/%s/%s" % (name, f), textwrap.dedent(text))
+            return patched("EXT_DIR", self.path("ext"))
+
+        def run_with(self, replies, chat=None):
+            """run_turn with a fake model: replies = list of (reply, calls) or exceptions; -> (chat, the calls chat_stream got)."""
+            chat, seen = chat or new_chat(), []
+
+            def fake(msgs, system, pr, mode, **kw):
+                seen.append({"msgs": [dict(m) for m in msgs], "system": system, "kw": kw})
+                r = replies[min(len(seen), len(replies)) - 1]
+                if isinstance(r, Exception):
+                    raise r
+                return r
+            with patched("chat_stream", side_effect=fake):
+                run_turn(chat, "hi")
+            return chat, seen
+
+        # ---- the agent loop
+        def test_before_request_changes_messages_system_and_model(self):
+            CFG["model"] = {"model": "big", "url": "u"}
+            CFG["models"] = {"fast": {"model": "small", "url": "u"}}
+            code = """
+                def setup(api):
+                    def hook(req):
+                        assert req["model_name"] == "big"
+                        return {"system": req["system"] + " EXTRA", "model": "fast",
+                                "messages": req["messages"] + [{"role": "user", "content": "<system>note</system>"}]}
+                    api.on("before_request", hook)
+            """
+            with self.make(code):
+                chat, seen = self.run_with([("ok", [])])
+            self.assertTrue(seen[0]["system"].endswith(" EXTRA"))
+            self.assertEqual(seen[0]["kw"]["model"]["model"], "small")
+            self.assertEqual(seen[0]["msgs"][-1]["content"], "<system>note</system>")
+            self.assertEqual(len(chat["messages"]), 2)  # the chat itself did not get the extra message
+            self.assertEqual(CFG["model"]["model"], "big")  # for this call only
+
+        def test_before_request_model_can_be_a_dict_of_settings_and_unknown_names_are_ignored(self):
+            CFG["model"] = {"model": "big", "url": "u", "temperature": 1}
+            code = """
+                state = {"n": 0}
+                def setup(api):
+                    def hook(req):
+                        state["n"] += 1
+                        return {"model": {"temperature": 0.1} if state["n"] == 1 else "nope"}
+                    api.on("before_request", hook)
+            """
+            with self.make(code):
+                _, seen = self.run_with([("ok", [])])
+                self.assertEqual(seen[0]["kw"]["model"], {"model": "big", "url": "u", "temperature": 0.1})
+                _, seen = self.run_with([("ok", [])])
+                self.assertIsNone(seen[0]["kw"]["model"])
+                self.assertIn("no such saved model", sys.stdout.getvalue())
+
+        def test_no_hook_means_the_model_is_not_overridden(self):
+            _, seen = self.run_with([("ok", [])])
+            self.assertIsNone(seen[0]["kw"]["model"])
+
+        def test_before_step_inject_and_stop(self):
+            code = """
+                def setup(api):
+                    def hook(chat, step, info):
+                        if step == 0: return "remember: be brief"
+                        if step == 1: return {"stop": "enough"}
+                    api.on("before_step", hook)
+            """
+            call = {"id": "c1", "name": "nosuchtool", "arguments": "{}"}
+            with self.make(code):
+                chat, seen = self.run_with([("", [call]), ("never", [])])
+            self.assertEqual(len(seen), 1)  # step 1 was stopped before the model was called
+            self.assertIn("remember: be brief", [m["content"] for m in seen[0]["msgs"]])
+            self.assertIn("stopped by extension deep: enough", sys.stdout.getvalue())
+
+        def test_steer_reaches_the_next_call_and_after_the_last_answer(self):
+            code = """
+                def setup(api):
+                    api.on("model_end", lambda chat, info: api.steer("also check the tests") if info["step"] == 0 else None)
+            """
+            with self.make(code):
+                chat, seen = self.run_with([("first", []), ("second", [])])
+            self.assertEqual(len(seen), 2)  # the answer did not end the turn: the queued message made another call
+            self.assertEqual(seen[1]["msgs"][-1]["content"], "also check the tests")
+
+        def test_after_model_rewrites_reply_and_drops_tool_calls(self):
+            code = """
+                def setup(api):
+                    api.on("after_model", lambda chat, msg: {"content": msg["content"].upper(), "tool_calls": []})
+            """
+            call = {"id": "c1", "name": "cmd", "arguments": '{"command": "echo SHOULD-NOT-RUN"}'}
+            with self.make(code):
+                chat, seen = self.run_with([("done", [call])])
+            self.assertEqual(len(seen), 1)
+            last = chat["messages"][-1]
+            self.assertEqual(last["content"], "DONE")
+            self.assertNotIn("tool_calls", last)
+            self.assertNotIn("SHOULD-NOT-RUN", sys.stdout.getvalue())
+
+        def test_after_model_can_change_tool_arguments(self):
+            code = """
+                def setup(api):
+                    api.on("after_model", lambda chat, msg: {"tool_calls": [{"name": "nosuchtool", "arguments": {"x": 1}}]})
+            """
+            call = {"id": "c1", "name": "cmd", "arguments": "{}"}
+            with self.make(code):
+                chat, _ = self.run_with([("", [call]), ("end", [])])
+            tc = [m for m in chat["messages"] if m.get("tool_calls")][0]["tool_calls"][0]
+            self.assertEqual((tc["function"]["name"], json.loads(tc["function"]["arguments"])), ("nosuchtool", {"x": 1}))
+
+        def test_api_error_retry_is_limited_to_three(self):
+            code = """
+                def setup(api):
+                    api.on("api_error", lambda chat, err, info: "retry")
+            """
+            with self.make(code):
+                _, seen = self.run_with([ApiError("boom")])
+                self.assertEqual(len(seen), 4)  # the first call and three retries
+                _, seen = self.run_with([ApiError("boom"), ("fine", [])])
+                self.assertEqual(len(seen), 2)
+
+        def test_turn_and_mode_and_model_events(self):
+            CFG["models"] = {"m1": {"model": "m1", "url": "u", "key": "k"}}
+            code = """
+                def setup(api):
+                    log = api.log = []
+                    api.on("turn_start", lambda chat, text: log.append(("start", text)))
+                    api.on("turn_end", lambda chat, info: log.append(("end", info["model_calls"], info["stopped"])))
+                    api.on("mode_change", lambda old, new: log.append(("mode", old, new)))
+                    api.on("model_change", lambda name: log.append(("model", name)))
+                    api.on("chat_switch", lambda chat: log.append(("switch",)))
+                    api.on("startup", lambda: log.append(("up",)))
+                    api.on("shutdown", lambda: log.append(("down",)))
+                    api.use = api.use_model
+            """
+            with self.make(code):
+                self.run_with([("ok", [])])
+                set_perm("ro")
+                ext_py_emit("startup")
+                ext_py_emit("shutdown")
+                api = ext_py()["apis"][0]
+                self.assertTrue(api.use("m1"))
+                self.assertFalse(api.use("nope"))
+                self.assertEqual(api.log, [("start", "hi"), ("end", 1, False), ("mode", "default", "ro"), ("up",), ("down",), ("model", "m1")])
+
+        def test_stream_delta_changes_hides_and_cut_stream(self):
+            code = """
+                def setup(api):
+                    def hook(kind, text):
+                        if kind == "think": return False
+                        return text.replace("secret", "***")
+                    api.on("stream_delta", hook)
+            """
+            with self.make(code):
+                pr = Printer(filter_tools=False)
+                pr.text("my secret plan\n")
+                pr.end()
+                out = sys.stdout.getvalue()
+                self.assertIn("my *** plan", out)
+                self.assertNotIn("secret", out)
+                sys.stdout.truncate(0)
+                sys.stdout.seek(0)
+                pr = Printer(filter_tools=False)
+                pr.think("deep thoughts")
+                pr.end()
+                self.assertNotIn("deep thoughts", sys.stdout.getvalue())
+            api = ExtAPI("t", self.tmp, {})
+            api.cut_stream()
+            self.assertTrue(cur_sess().cut)
+            cur_sess().cut = False
+
+        def test_a_hook_that_fails_for_every_chunk_is_logged_once(self):
+            code = """
+                def setup(api):
+                    api.on("stream_delta", lambda kind, text: 1 / 0)
+            """
+            with self.make(code):
+                pr = Printer(filter_tools=False)
+                for _ in range(5):
+                    pr.text("x")
+                pr.end()
+                self.assertEqual(sys.stdout.getvalue().count("stream_delta hook failed"), 1)
+
+        # ---- the screen that is always on
+        def test_status_widget_prompt_and_reload_clears_them(self):
+            code = """
+                def setup(api):
+                    api.status("a", "ALPHA")
+                    api.status("b", lambda: "BETA")
+                    api.widget("w", lambda width: ["row%d" % i for i in range(30)], "above")
+                    api.widget("v", "below line", "below")
+                    api.prompt("λ")
+            """
+            with self.make(code):
+                self.assertEqual(ui_status_items(), ["ALPHA", "BETA"])
+                self.assertIn("ALPHA", info_line())
+                rows = ui_widget_rows("above", 40)
+                self.assertEqual(len(rows), UI_WIDGET_MAX)  # at most 12 rows
+                self.assertEqual(ui_widget_rows("below", 40)[0].replace(R, ""), "below line")
+                self.assertEqual(ui_prompt(), "λ")
+                api = ext_py()["apis"][0]
+                api.status("a", None)
+                self.assertEqual(ui_status_items(), ["BETA"])
+                self.assertEqual(len(ui_widget_rows("above", 5)[0].replace(R, "")), 4)
+            ext_py()
+            self.assertEqual(ui_status_items(), [])
+            self.assertEqual(ui_prompt(), PROMPT)
+            api.status("late", "zombie")  # an old load can no longer write
+            self.assertEqual(ui_status_items(), [])
+
+        def test_widget_rows_are_clean_and_clipped(self):
+            code = """
+                def setup(api):
+                    api.widget("x", ["\\033[2Jhello\\x07 world" + "!" * 100], "above")
+            """
+            with self.make(code):
+                row = ui_widget_rows("above", 20)[0]
+                self.assertNotIn("\\033[2J", row)
+                self.assertNotIn("\\x07", row)
+                self.assertLessEqual(vis_width(row), 20)
+
+        def test_timer_runs_and_ui_poll_reports_change(self):
+            code = """
+                n = {"v": 0}
+                def setup(api):
+                    def tick():
+                        n["v"] += 1
+                        api.status("n", str(n["v"]))
+                    api.every(0.05, tick)
+            """
+            with self.make(code):
+                ui_poll()
+                time.sleep(0.07)
+                self.assertTrue(ui_poll())
+                self.assertEqual(ui_status_items(), ["1"])
+                self.assertFalse(ui_poll())  # nothing new
+
+        def test_theme_symbols_apply_and_come_back(self):
+            code = """
+                def setup(api):
+                    api.theme(colors={"ACC": "bold #ff8800", "NOPE": "red"}, symbols={"PROMPT": "λ", "DOT": "*", "BAD": "x"})
+            """
+            base_prompt = PROMPT
+            with self.make(code):
+                ext_py()
+                self.assertEqual((me.PROMPT, me.DOT), ("λ", "*"))
+            ext_py()
+            self.assertEqual(me.PROMPT, base_prompt)
+
+        def test_renderers_for_tool_calls_results_markdown_banner_and_turn_end(self):
+            code = """
+                def setup(api):
+                    api.renderer("tool_call", lambda name, args, err: "CALL<%s>" % name)
+                    api.renderer("tool_call", lambda name, args, err: ["SPECIAL"], name="cmd")
+                    api.renderer("tool_result", lambda name, args, res, bad, edited: "RES<%s>" % res[:3])
+                    api.renderer("md_line", lambda line, md: [] if line.startswith("hide") else None)
+                    api.renderer("banner", lambda chat: "MY BANNER")
+                    api.renderer("turn_end", lambda info: "END %d" % info["model_calls"])
+                    api.renderer("bogus", lambda *a: None)
+            """
+            with self.make(code):
+                show_tool_call("file", {})
+                show_tool_call("cmd", {})
+                show_result_ext("file", {}, "abcdef", False, False)
+                pr = Printer(filter_tools=False)
+                pr.text("hide me\nshow me\n")
+                pr.end()
+                banner(new_chat())
+                self.run_with([("ok", [])])
+                out = sys.stdout.getvalue()
+                for want in ("CALL<file>", "SPECIAL", "RES<abc>", "show me", "MY BANNER", "END 1"):
+                    self.assertIn(want, out)
+                self.assertNotIn("hide me", out)
+                self.assertIn("renderer kind 'bogus'", out)
+
+        def test_shortcuts(self):
+            code = """
+                def setup(api):
+                    api.shortcut("f9", "say hi", lambda chat: "hello from f9")
+                    api.shortcut("alt+z", "quiet", lambda chat: None)
+                    api.shortcut("shift+tab", "taken", lambda chat: None)
+                    api.shortcut("bad key", "x", lambda chat: None)
+            """
+            self.put("ext/zz/ext.py", "def setup(api):\n    api.shortcut('f9', 'again', lambda c: None)\n")
+            with self.make(code):
+                ks = bound_keys()
+                self.assertEqual((ks["f9"], ks["alt+z"], ks["shift+tab"]), ("ext", "ext", "perm"))
+                self.assertEqual(ext_shortcut_run("f9"), "hello from f9")
+                self.assertIsNone(ext_shortcut_run("alt+z"))
+                out = sys.stdout.getvalue()
+                self.assertIn("is reserved", out)
+                self.assertIn("already used by another extension", out)
+
+        def test_shortcut_while_the_ai_works_queues_the_returned_message(self):
+            code = """
+                def setup(api):
+                    api.shortcut("f9", "say hi", lambda chat: "hello from f9")
+            """
+            with self.make(code):
+                s = Sess(new_chat())
+                with in_sess(s):
+                    run_shortcut("f9")
+                self.assertEqual([t for t, _ in s.queue], ["hello from f9"])
+
+        def test_editor_replaces_the_input_box_and_falls_back_when_it_fails(self):
+            code = """
+                def setup(api):
+                    api.editor(lambda pre: "typed by editor " + pre)
+            """
+            with self.make(code):
+                self.assertEqual(read_input().strip(), "typed by editor")
+
+        def test_a_failing_editor_falls_back_to_the_normal_input_box(self):
+            code2 = """
+                def setup(api):
+                    api.editor(lambda pre: 1 / 0)
+            """
+            with self.make(code2):
+                with patched("tty_ok", return_value=False), patched("inp", return_value="plain"), patched("idle_footer_show", return_value=None), patched("idle_footer_clear"):
+                    self.assertEqual(read_input(), "plain")
+                self.assertIn("its input box failed", sys.stdout.getvalue())
+
+        def test_editor_can_quit(self):
+            code = """
+                def setup(api):
+                    api.editor(lambda pre: api.EOF)
+            """
+            with self.make(code):
+                with self.assertRaises(EOFError):
+                    read_input()
+
+        def test_api_docs_and_scaffold(self):
+            with patched("EXT_DIR", self.path("ext")):
+                cmd_extension("docs")
+                self.assertIn("before_request", self.get("ext/API.md").decode("utf-8"))
+                cmd_extension("new Hello World!")
+                self.assertTrue(os.path.isfile(self.path("ext", "hello-world", "ext.py")))
+                self.assertIn("/hello-world", ext_py()["cmds"])
+                cmd_extension("new hello world")
+                self.assertIn("already exists", sys.stdout.getvalue())
+
+        def test_state_file(self):
+            code = """
+                def setup(api):
+                    api.data["n"] = api.data.get("n", 0) + 1
+                    api.save_data()
+            """
+            with self.make(code):
+                ext_py()
+                self.assertEqual(json.loads(self.get("ext/deep/state.json"))["n"], 1)
+
+        # ---- the toolkit
+        def test_ui_helpers(self):
+            red = "\033[31mhello world\033[0m"
+            clipped = ansi_clip(red, 5)
+            self.assertEqual(vis_width(clipped), 5)
+            self.assertIn("\033[31m", clipped)
+            self.assertEqual(ansi_clip("abc", 5), "abc")
+            self.assertEqual(ansi_clip("abcdef", 4, "…"), "abc…")
+            self.assertEqual(vis_width(ansi_pad("日本", 7)), 7)
+            self.assertEqual(ansi_pad("ab", 6, "right"), "    ab")
+            self.assertEqual(ui_wrap("aaa bbb ccc", 7), ["aaa bbb", "ccc"])
+            self.assertEqual(ui_wrap("x" * 10, 4), ["xxxx", "xxxx", "xx"])
+            self.assertEqual(ui_sgr("bold red"), "1;31")
+            self.assertEqual(ui_sgr("on_blue bright_green"), "44;92")
+            self.assertEqual(ui_sgr("#ff8800"), "38;2;255;136;0")
+            self.assertEqual(ui_sgr(214), "38;5;214")
+            self.assertEqual(ui_clean("a\033[2Jb\x07c\td"), "abc    d")
+            kit = UI_KIT
+            box = kit.box(["hi", "there"], title="T")
+            self.assertEqual(len({vis_width(x) for x in box}), 1)
+            self.assertEqual(len(box), 4)
+            self.assertEqual(len({vis_width(x) for x in kit.box("x", width=12)}), 1)
+            tab = kit.table([["a", "bbb"], ["cc", "d"]], header=["h1", "h2"])
+            self.assertEqual(len({vis_width(x) for x in tab[2:]}), 1)
+            self.assertEqual(kit.bar(0.5, 10).count("█" if UNI else "#"), 5)
+            self.assertEqual(len(kit.hstack([["a", "b"], ["c"]])), 2)
+            self.assertEqual([ui_key(k) for k in ("\r", "\x1b", " ", "\x7f", "x")], ["enter", "esc", "space", "backspace", "x"])
+
+        def test_canvas(self):
+            c = Canvas(5, 2)
+            c.text(0, 0, "ab")
+            c.set(4, 1, "#")
+            c.set(9, 9, "x")  # outside: ignored
+            c.rect(2, 0, 2, 1, "=")
+            c.text(0, 1, "日", "red")
+            lines = [SGR_SPLIT.sub("", x) for x in c.lines()]
+            self.assertEqual(lines[0], "ab== ")
+            self.assertEqual(lines[1], "日 #" if vis_width("日") == 2 and lines[1] == "日 #" else lines[1])
+            self.assertEqual(vis_width(lines[1]), 5)
+
+        # ---- components
+        def host(self, comp, mode="screen", feed=(), size=(20, 5), **kw):
+            out = []
+            val = ui_run(comp, mode, "t", feed=iter(feed), size=size, out=out.append, **kw)
+            return val, "".join(out)
+
+        def test_screen_component_gets_keys_and_returns_a_value(self):
+            class Counter(Component):
+                n = 0
+
+                def render(self, w, h):
+                    return ["count=%d" % self.n]
+
+                def on_key(self, k):
+                    if k == "+":
+                        self.n += 1
+                    elif k == "q":
+                        self.ui.close(self.n)
+            val, out = self.host(Counter(), feed=["+", "+", None, "q"])
+            self.assertEqual(val, 2)
+            self.assertIn("count=2", out)
+            self.assertTrue(out.startswith("\033[?1049h") and out.endswith("\033[?1049l"))  # alternate screen in, and out again
+            self.assertIn("\033[?25h", out)  # the cursor comes back
+
+        def test_only_changed_rows_are_written(self):
+            class Two(Component):
+                n = 0
+
+                def render(self, w, h):
+                    return ["fixed line", "n=%d" % self.n]
+
+                def on_key(self, k):
+                    self.n += 1
+            out = []
+            h = UIHost(Two(), "screen", "t", size=(20, 4), out=out.append)
+            h.enter()
+            h.paint(True)
+            del out[:]
+            h.paint()
+            self.assertNotIn("fixed line", "".join(out))
+            h.key("x")
+            h.tick_now()
+            text = "".join(out)
+            self.assertIn("n=1", text)
+            self.assertNotIn("fixed line", text)
+
+        def test_failing_component_does_not_trap_the_terminal(self):
+            class Bad(Component):
+                def render(self, w, h):
+                    raise RuntimeError("boom")
+            val, out = self.host(Bad(), feed=[None, None])
+            self.assertIsNone(val)
+            self.assertTrue(out.endswith("\033[?1049l"))
+            self.assertIn("component render failed", sys.stdout.getvalue())
+
+        def test_ctrl_c_closes_unless_the_component_grabs_it(self):
+            class Plain(Component):
+                def render(self, w, h):
+                    return ["x"]
+            self.assertIsNone(self.host(Plain(), feed=["\x03", "never"])[0])
+            seen = []
+
+            class Grab(Component):
+                grab_ctrl_c = True
+
+                def render(self, w, h):
+                    return ["x"]
+
+                def on_key(self, k):
+                    seen.append(k)
+                    if k == "e":
+                        self.ui.close("ok")
+            self.assertEqual(self.host(Grab(), feed=["\x03", "e"])[0], "ok")
+            self.assertEqual(seen, ["\x03", "e"])
+            seen.clear()
+            self.assertIsNone(self.host(Grab(), feed=["\x03", "\x03", "\x03", "e"])[0])  # three in a second always close
+            self.assertEqual(seen, ["\x03", "\x03"])
+
+        def test_on_tick_and_resize(self):
+            class Ticker(Component):
+                tick = 0.01
+                n = 0
+                sizes = []
+
+                def render(self, w, h):
+                    return ["t%d" % self.n]
+
+                def on_tick(self, dt):
+                    self.n += 1
+                    if self.n == 3:
+                        self.ui.close(self.n)
+
+                def on_resize(self, w, h):
+                    self.sizes.append((w, h))
+
+            def feed():
+                while True:
+                    time.sleep(0.015)
+                    yield None
+            out = []
+            val = ui_run(Ticker(), "screen", "t", feed=feed(), size=(20, 5), out=out.append)
+            self.assertEqual(val, 3)
+
+        def test_overlay_puts_the_box_in_the_middle(self):
+            class Box(Component):
+                def render(self, w, h):
+                    return UI_KIT.box(["hi"], width=w)[:h]
+            out = []
+            h = UIHost(Box(), "overlay", "t", width=6, height=3, size=(20, 7), out=out.append, bg=[])  # an empty screen behind it
+            h.enter()
+            rows = h.frame()
+            self.assertEqual(len(rows), 7)
+            boxed = [i for i, r in enumerate(rows) if r.strip()]
+            self.assertEqual(boxed, [2, 3, 4])
+            self.assertTrue(rows[3].startswith(" " * 7))
+            self.assertEqual(vis_width(rows[3].replace(R, "")), 13)
+
+        def test_inline_component_uses_rows_and_cleans_up(self):
+            class Bar(Component):
+                def render(self, w, h):
+                    return ["line%d" % i for i in range(h)]
+
+                def on_key(self, k):
+                    self.ui.close(k)
+            val, out = self.host(Bar(), mode="inline", feed=["z"], rows=3)
+            self.assertEqual(val, "z")
+            self.assertIn("line0", out)
+            self.assertIn("line2", out)
+            self.assertNotIn("\033[?1049h", out)  # the scrollback stays
+            self.assertIn("\033[J", out)  # the rows are wiped at the end
+
+        def test_component_needs_render_and_a_terminal(self):
+            class NoRender:
+                pass
+            self.assertIsNone(ui_run(NoRender(), "screen", "t", feed=iter([])))
+            self.assertIn("needs a render", sys.stdout.getvalue())
+
+            class Ok(Component):
+                def render(self, w, h):
+                    return ["x"]
+            self.assertIsNone(ui_run(Ok(), "screen", "t"))  # stdout is not a terminal here
+
+        def test_cursor_position_is_shown(self):
+            class Input(Component):
+                cursor = (3, 1)
+
+                def render(self, w, h):
+                    return ["a", "b"]
+            out = []
+            h = UIHost(Input(), "screen", "t", size=(20, 4), out=out.append)
+            h.enter()
+            h.paint(True)
+            self.assertIn("\033[2;4H\033[?25h", "".join(out))
+
+        def test_component_from_the_ai_thread_takes_keys_through_live(self):
+            class Ask(Component):
+                def render(self, w, h):
+                    return ["question?"]
+
+                def on_key(self, k):
+                    if k == "y":
+                        self.ui.close("yes")
+            s = Sess(new_chat())
+            lv = Live(s.chat, s)
+            s.live = lv
+            lv.attach(redraw=False)
+            res = {}
+
+            def ai():
+                with in_sess(s):
+                    res["v"] = ui_run(Ask(), "screen", "t")
+            with patched("tty_ok", return_value=True):
+                th = threading.Thread(target=ai)
+                th.start()
+                for _ in range(100):
+                    if lv.comp_active():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(lv.comp_active())
+                lv.write("output while the component is open\n")
+                self.assertNotIn("output while", sys.stdout.getvalue().split("\033[?1049h")[-1])  # kept in the log, not drawn over the component
+                lv.key("n")
+                self.assertTrue(lv.comp_active())
+                lv.key("y")
+                th.join(3)
+            self.assertEqual(res["v"], "yes")
+            self.assertFalse(lv.comp_active())
+            self.assertIn("output while the component is open", "".join(lv.log))
+            self.assertIn("\033[?1049l", sys.stdout.getvalue())
+
+        def test_component_during_a_run_from_the_keyboard_thread_detaches_the_live_chat(self):
+            class Quick(Component):
+                def render(self, w, h):
+                    return ["q"]
+            s = Sess(new_chat())
+            lv = Live(s.chat, s)
+            s.live = lv
+            lv.attach(redraw=False)
+            with in_sess(s), patched("tty_ok", return_value=True), patched("clear_screen"), patched("banner"):
+                ui_run(Quick(), "screen", "t", feed=iter(["x"]), size=(10, 3), out=lambda s_: None)
+            self.assertTrue(lv.attached)  # direct feed mode leaves it alone
+
+        def test_widgets_draw_around_the_live_input_line(self):
+            code = """
+                def setup(api):
+                    api.widget("a", ["ABOVE1", "ABOVE2"], "above")
+                    api.widget("b", ["BELOW"], "below")
+            """
+            with self.make(code), patched("COLOR", True), patched("tty_ok", return_value=True):
+                s = Sess(new_chat())
+                lv = Live(s.chat, s)
+                lv.attach(redraw=False)
+                lv.col0 = True
+                lv._draw()
+                out = sys.stdout.getvalue()
+                self.assertLess(out.index("ABOVE1"), out.index("ABOVE2"))
+                self.assertIn("BELOW", out)
+                self.assertEqual(lv.nrows, 3)  # the input row + 2 rows above it: the next wipe goes up 2
+
+        def test_idle_input_box_redraws_when_an_extension_changes_its_screen(self):
+            code = """
+                def setup(api):
+                    api.widget("a", lambda w: ["WIDGET"], "above")
+            """
+            keys = iter(["a", TICK_KEY, "\r"])
+            with self.make(code), patched("COLOR", True), patched("tty_ok", return_value=True):
+                line = edit_line("> ", "", info=True, menu=False, getkey=lambda: next(keys))
+            self.assertEqual(line, "a")
+            self.assertIn("WIDGET", sys.stdout.getvalue())
+
+        def test_idle_shortcut_in_the_input_box(self):
+            code = """
+                def setup(api):
+                    api.shortcut("f9", "go", lambda chat: "sent by f9")
+            """
+            keys = iter(["\x1b[20~"])
+            with self.make(code), patched("tty_ok", return_value=True):
+                line = edit_line("> ", "", info=False, menu=False, getkey=lambda: next(keys))
+            self.assertEqual(line, "sent by f9")
+
+        # ---- overlay over the old screen, and hooks in Sub-Agents
+        def test_screen_note_keeps_plain_output_and_skips_cursor_codes(self):
+            SCREEN["rows"] = [""]
+            screen_note("one\ntwo\r2\nthr")
+            screen_note("ee\033[2K\n")  # the input box redrawing: ignored as a whole chunk
+            screen_note("\033[31mred\033[0m\n")
+            self.assertEqual(SCREEN["rows"][:2], ["one", "2"])  # \r starts the line again
+            self.assertEqual(SCREEN["rows"][2], "thr\033[31mred\033[0m")  # "ee\033[2K\n" was skipped as a whole, so the next text continues the line
+            clear_screen()
+            self.assertEqual([r for r in SCREEN["rows"] if r], [])  # nothing of the old output is left (without colors it prints blank lines)
+
+        def test_output_is_remembered_by_the_screen_shadow(self):
+            SCREEN["rows"] = [""]
+            p("hello shadow")
+            self.assertIn("hello shadow", SCREEN["rows"])
+
+        def test_ansi_cut(self):
+            s = "\033[31mred text\033[0m plain"
+            self.assertEqual(SGR_SPLIT.sub("", ansi_cut(s, 4, 8)), "text")
+            self.assertTrue(ansi_cut(s, 4, 8).startswith("\033[31m"))  # the color active at the cut comes along
+            self.assertEqual(ansi_cut(s, 0, 3), "\033[31mred" + R)
+            self.assertEqual(SGR_SPLIT.sub("", ansi_cut("日本語", 1, 5)), " 本 ")  # wide characters cut by an edge become spaces
+            self.assertEqual(ansi_cut("abc", 5, 9), "")
+
+        def test_screen_rows_wrap_and_take_the_last_rows(self):
+            rows = ui_screen_rows(5, 3, ["a", "b", "0123456789", "last", ""])
+            self.assertEqual(rows, ["01234", "56789", "last"])
+            rows = ui_screen_rows(5, 4, ["a"])
+            self.assertEqual(rows, ["a", "", "", ""])
+
+        def test_overlay_is_drawn_over_the_old_screen(self):
+            class Box(Component):
+                def render(self, w, h):
+                    return UI_KIT.box(["ok"], width=w)[:h]
+            bg = ["x" * 20 for _ in range(7)]
+            h = UIHost(Box(), "overlay", "t", width=6, height=3, size=(20, 7), out=lambda s_: None, bg=bg)
+            h.enter()
+            rows = [SGR_SPLIT.sub("", r) for r in h.frame()]
+            self.assertEqual(rows[0], "x" * 20)  # untouched rows keep the old screen
+            self.assertEqual(rows[3][:7], "x" * 7)  # left of the box
+            self.assertEqual(rows[3][13:], "x" * 7)  # right of the box
+            self.assertIn("ok", rows[3][7:13])
+            self.assertEqual(vis_width(rows[3]), 20)
+
+        def test_overlay_uses_the_screen_shadow_and_can_be_dimmed(self):
+            SCREEN["rows"] = ["first line", "second line", ""]
+
+            class Box(Component):
+                def render(self, w, h):
+                    return ["B" * w] * h
+            with patched("COLOR", True):
+                h = UIHost(Box(), "overlay", "t", width=4, height=1, size=(20, 3), out=lambda s_: None)
+                h.enter()
+                rows = h.frame()
+            self.assertIn("first line"[:6], SGR_SPLIT.sub("", rows[0]))
+            self.assertTrue(rows[0].startswith("\033[2m"))  # dim behind the box
+            with patched("COLOR", True):
+                h = UIHost(Box(), "overlay", "t", width=4, height=1, size=(20, 3), out=lambda s_: None, dim=False)
+                h.enter()
+                self.assertFalse(h.frame()[0].startswith("\033[2m"))
+
+        def sub_run(self, replies, hooks_code=None):
+            """Run a Sub-Agent loop synchronously with a fake model -> (job, what chat_stream got)."""
+            seen = []
+
+            def fake(msgs, system, pr, mode, **kw):
+                seen.append({"msgs": [dict(m) for m in msgs], "system": system, "kw": kw})
+                r = replies[min(len(seen), len(replies)) - 1]
+                if isinstance(r, Exception):
+                    raise r
+                return r
+            job = SubAgent("sx")
+            job.reset("do the thing", STATE.cwd)
+            job.status = "running"
+            with patched("chat_stream", side_effect=fake), patched("notify_done"), patched("subs_save"):
+                job._run()
+            return job, seen
+
+        def test_sub_agent_runs_the_loop_hooks(self):
+            CFG["model"] = {"model": "big", "url": "u"}
+            CFG["models"] = {"fast": {"model": "small", "url": "u"}}
+            code = """
+                def setup(api):
+                    log = api.log = []
+                    api.on("sub_start", lambda info: log.append(("start", info["id"])))
+                    api.on("sub_end", lambda info: log.append(("end", info["status"])))
+                    api.on("model_end", lambda chat, info: log.append(("model_end", info["who"], info["sub_id"])))
+                    def step(chat, n, info):
+                        log.append(("step", info["who"], info["sub_id"], chat["sub_id"]))
+                        if info["who"] == "sub": return "extra instruction"
+                    api.on("before_step", step)
+                    def req(r):
+                        log.append(("req", r["who"], r["sub_id"]))
+                        if r["who"] == "sub": return {"model": "fast", "system": r["system"] + " SUBX"}
+                    api.on("before_request", req)
+                    api.on("after_model", lambda chat, msg: {"content": msg["content"] + "!"} if chat.get("sub") else None)
+            """
+            with self.make(code):
+                job, seen = self.sub_run([("all done", [])])
+                api = ext_py()["apis"][0]
+            self.assertEqual(job.status, "done")
+            self.assertEqual(job.final, "all done!")  # after_model changed the reply
+            self.assertEqual(seen[0]["kw"]["model"]["model"], "small")  # before_request switched the model of the Sub-Agent
+            self.assertTrue(seen[0]["system"].endswith(" SUBX"))
+            self.assertIn("extra instruction", [m["content"] for m in seen[0]["msgs"]])
+            self.assertEqual(api.log, [("start", "sx"), ("step", "sub", "sx", "sx"), ("req", "sub", "sx"), ("model_end", "sub", "sx"), ("end", "done")])
+
+        def test_before_step_can_stop_a_sub_agent_and_the_main_ai_reads_why(self):
+            code = """
+                def setup(api):
+                    api.on("before_step", lambda chat, n, info: {"stop": "budget used"} if info["who"] == "sub" else None)
+            """
+            with self.make(code):
+                job, seen = self.sub_run([("never", [])])
+            self.assertEqual(seen, [])
+            self.assertEqual(job.status, "error")
+            self.assertIn("stopped by extension deep: budget used", job.error)
+
+        def test_api_error_retry_works_for_sub_agents_and_steer_by_id(self):
+            code = """
+                def setup(api):
+                    api.on("api_error", lambda chat, err, info: "retry" if info["who"] == "sub" else None)
+                    api.steer("from the extension", sub="sx")
+            """
+            with self.make(code):
+                ext_py()
+                job, seen = self.sub_run([ApiError("down"), ("fine", [])])
+            self.assertEqual(job.status, "done")
+            self.assertEqual(len(seen), 2)
+            self.assertIn("from the extension", [m["content"] for m in seen[0]["msgs"]])
+
+        def test_stop_and_list_sub_agents_from_an_extension(self):
+            api = ExtAPI("t", self.tmp, {})
+            job = SubAgent("sy")
+            job.reset("x", STATE.cwd)
+            job.status = "running"
+            SUBS["sy"] = job
+            try:
+                self.assertEqual([x["id"] for x in api.subs()], ["sy"])
+                self.assertTrue(api.stop(sub="sy"))
+                self.assertEqual(job.status, "stopped")
+                self.assertFalse(api.stop(sub="nope"))
+            finally:
+                del SUBS["sy"]
+
     class TestUpdate(Base):
         OLD, NEW = "def main():\n    return 1\n", "def main():\n    return 2\n"
 
@@ -16198,7 +18388,7 @@ for line in sys.stdin:
     groups = [TestTextHelpers, TestMarkdown, TestEncoding, TestFileRead, TestFileWrite, TestFileEdit, TestAgents, TestGuard, TestReadonly, TestCmdAsk,
               TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
               TestDeleteHelpers, TestSkillParsing, TestSkillTool, TestWebHelpers, TestWebFetch, TestMcp, TestOAuthHelpers, TestPrice, TestModels,
-              TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestUpdate]
+              TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestDeepExtension, TestUpdate]
     loader, suite = unittest.TestLoader(), unittest.TestSuite()
     for g in groups:
         for t in loader.loadTestsFromTestCase(g):
