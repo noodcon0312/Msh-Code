@@ -38,8 +38,40 @@ LOAD_ERR = (OSError,) + SHAPE_ERR                                 # reading a JS
 FETCH_ERR = NET_ERR + SHAPE_ERR                                   # a request whose reply is then picked apart
 
 # ------------------------------------------------------------------ paths, constants
+def rmtree_hard(path, tries=6):
+    """Delete a folder tree that may hold read-only files (git objects) or files a process has only just released (Windows). Retries a few times.
+    -> True when the folder is gone."""
+    import gc
+
+    def force(func, p, _exc):  # called for every file or folder that could not be deleted: make it writable and try once more
+        for q in (p, os.path.dirname(p)):
+            try:
+                os.chmod(q, 0o700)
+            except OSError:
+                pass
+        try:
+            func(p)
+        except OSError:
+            pass  # the next round tries again
+    for i in range(tries):
+        gc.collect()  # an unclosed file object of a test still holds its file on Windows
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=force)
+        else:
+            shutil.rmtree(path, onerror=force)
+        if not os.path.exists(path):
+            return True
+        time.sleep(0.2 * (i + 1))
+    return False
+
+
 if sys.argv[1:2] == ["test"]:  # `python mshcode.py test`: always a throw-away data folder, so the real ~/.mshcode is never touched
-    os.environ["MSH_HOME"] = tempfile.mkdtemp(prefix="mshtest-")
+    TEST_ROOT = tempfile.mkdtemp(prefix="mshtest-")  # holds the data folder and every temp folder of the run (home/ and tmp/), so one delete cleans all
+    os.environ["MSH_HOME"] = os.path.join(TEST_ROOT, "home")
+    tempfile.tempdir = os.path.join(TEST_ROOT, "tmp")
+    os.makedirs(os.environ["MSH_HOME"])
+    os.makedirs(tempfile.tempdir)
+    atexit.register(rmtree_hard, TEST_ROOT)  # also when the run is stopped with Ctrl+C
 INCOGNITO = bool(os.environ.get("MSH_INCOGNITO_HOME"))  # set by /incognito: this run uses a throw-away data folder, see cmd_incognito
 REAL_HOME = os.environ.get("MSH_HOME") or os.path.join(os.path.expanduser("~"), ".mshcode")  # the normal data folder, also while incognito
 HOME = os.environ.get("MSH_INCOGNITO_HOME") or REAL_HOME
@@ -968,8 +1000,27 @@ def migrate_sub():
         p("sub is now set per model: %s has it on (change it in /sub)" % (cur.get("model") or "(not set)"), DIM)
 
 
+ENV_OS = []  # the OS text, worked out once per run
+
+
+def os_name():
+    """A short OS description for the system prompt. platform.platform() asks WMI on Windows, which can take seconds the first time it is called in
+    a process (it would delay the first message), so Windows reads the version from sys.getwindowsversion() instead, which is instant."""
+    if not ENV_OS:
+        try:
+            if os.name == "nt":
+                v = sys.getwindowsversion()
+                ENV_OS.append("Windows %s (%d.%d.%d)" % ("11" if v.major == 10 and v.build >= 22000 else str(v.major), v.major, v.minor, v.build))
+            else:
+                ENV_OS.append(platform.platform())
+        except (AttributeError, OSError, ValueError):
+            dbg()
+            ENV_OS.append(sys.platform)
+    return ENV_OS[0]
+
+
 def env_line():
-    return "\nENVIRONMENT: %s, shell: %s\n" % (platform.platform(), "cmd/powershell" if os.name == "nt" else "bash/sh")
+    return "\nENVIRONMENT: %s, shell: %s\n" % (os_name(), "cmd/powershell" if os.name == "nt" else "bash/sh")
 
 
 def about_block():
@@ -4480,7 +4531,7 @@ def skill_find(q):
         skill_add("%s@%s" % rows[r][:2])
 
 
-# ---- /market: browse and install skills from curated sources (a Hugging Face dataset and a folder of a GitHub repo)
+# ---- /market > Skills: browse and install skills from curated sources (a Hugging Face dataset and a folder of a GitHub repo)
 MARKETS = {
     "msh": {"label": "MSH Awesome Skills", "kind": "hf", "repo": "mondk/MSH-Awesome-Skills", "path": "skills",
             "url": "https://huggingface.co/datasets/mondk/MSH-Awesome-Skills"},
@@ -4679,7 +4730,7 @@ def market_preview(c):
         p("  ... (%d more lines)" % (len(lines) - 30), DIM)
 
 
-def cmd_market(arg):
+def market_skills(arg):
     keys, words, refresh = list(MARKETS), [], False
     for t in arg.split():
         if t.lower() in MARKETS:
@@ -4704,6 +4755,8 @@ def cmd_market(arg):
                 "Filter by keyword...%s" % (" (now: %s)" % q if q else ""), "Clear the filter", "Back"]
         m = Menu(labels + acts, sel=sel, checks=[c["name"] in picked for c in view] + [None] * len(acts), height=14, side=True,
                  title="%d skills%s   (%s = already installed)" % (len(view), " matching '%s'" % q if q else "", TICK))
+        m.tally = (len(view), "Install the ticked skills (%d)", len(picked - {c["name"] for c in view}))
+        m.retally()
         r = choose("", [], m, box=False)
         shown = {c["name"] for c in view}
         picked = (picked - shown) | {c["name"] for c, k in zip(view, m.checks) if k}
@@ -4730,6 +4783,199 @@ def cmd_market(arg):
             q, sel = "", 0
         else:
             return
+
+
+# ---- /market > Extensions: verified extensions from a Hugging Face dataset, copied into EXT_DIR (the folder /extension manages)
+EXT_MARKET = {"label": "MshCode Verified Extensions", "repo": "mondk/MshCode-Ext-Verified"}
+EXT_MARKET_CACHE = {}  # {"rows": [...]}: valid for this session (/market extensions refresh reloads)
+EXT_MARKET_LIMITS = (200, 2 * 1024 * 1024, 10 * 1024 * 1024)  # files per extension, bytes per file, bytes per extension
+EXT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+EXT_KINDS = (("ext.py", "py"), ("custom.json", "rules"), ("custom.jsonl", "rules"), ("safecmd.json", "safecmd"), ("safecmd.jsonl", "safecmd"))
+
+
+def ext_market_url(rel):
+    return "https://huggingface.co/datasets/%s/resolve/main/%s" % (EXT_MARKET["repo"], urllib.parse.quote(rel))
+
+
+def ext_market_tree():
+    """{folder name: [(path in the dataset, size)]} of the extension folders in the dataset.
+    A folder counts when it has a describe.md and at least one of ext.py, custom.json(l) or safecmd.json(l) directly inside."""
+    repo = EXT_MARKET["repo"]
+    try:
+        items = json.loads(hf_get("https://huggingface.co/api/datasets/%s/tree/main?recursive=true" % repo, 5000000).decode("utf-8"))
+        files = [(i.get("path", ""), i.get("size") or 0) for i in items if isinstance(i, dict) and i.get("type") == "file"]
+    except (ValueError, RuntimeError):
+        info = json.loads(hf_get("https://huggingface.co/api/datasets/%s" % repo, 5000000).decode("utf-8"))
+        files = [(s.get("rfilename", ""), 0) for s in info.get("siblings", []) if isinstance(s, dict)]
+    tree = {}
+    for path, size in files:
+        rel = safe_rel(path)
+        if rel is None or "/" not in rel or any(x.startswith(".") for x in rel.split("/")):
+            continue
+        name = rel.split("/", 1)[0]
+        if EXT_NAME_RE.fullmatch(name):
+            tree.setdefault(name, []).append((rel, size))
+    out = {}
+    for name, fs in sorted(tree.items()):
+        top = {r.split("/", 1)[1] for r, _ in fs}
+        if "describe.md" in top and any(f in top for f, _ in EXT_KINDS):
+            out[name] = fs
+    return out
+
+
+def ext_market_load(refresh=False):
+    """-> [{id, name, desc, about, files, kinds}] of the verified extensions ([] when nothing could be loaded; the reason is printed)."""
+    if refresh:
+        EXT_MARKET_CACHE.clear()
+    if "rows" not in EXT_MARKET_CACHE:
+        try:
+            if not INCOGNITO:
+                p("  loading %s ..." % EXT_MARKET["label"], DIM)
+            rows = []
+            for name, files in ext_market_tree().items():
+                try:
+                    meta, about = ext_describe_text(hf_get(ext_market_url(name + "/describe.md"), 200000).decode("utf-8", "replace"))
+                except RuntimeError as e:  # one broken extension must not hide the others
+                    say_warn("%s: %s" % (name, e))
+                    continue
+                top = {r.split("/", 1)[1] for r, _ in files}
+                kinds = list(dict.fromkeys(k for f, k in EXT_KINDS if f in top))
+                rows.append({"id": name, "name": meta.get("name") or name, "desc": meta.get("description") or first_line(about, 80), "about": about,
+                             "files": files, "kinds": kinds})
+            EXT_MARKET_CACHE["rows"] = rows
+        except (RuntimeError, OSError, ValueError) as e:
+            say_fail("%s: %s" % (EXT_MARKET["label"], e))
+            return []
+    return EXT_MARKET_CACHE["rows"]
+
+
+def ext_market_fetch(c, dest):
+    """Download every file of the extension c into the folder dest (paths relative to the extension's own folder)."""
+    max_files, max_file, max_total = EXT_MARKET_LIMITS
+    if len(c["files"]) > max_files:
+        raise RuntimeError("too many files in %s" % c["id"])
+    total = 0
+    for rel, size in c["files"]:
+        sub = safe_rel(rel.split("/", 1)[1])
+        if sub is None or size > max_file:
+            raise RuntimeError("refused %s" % rel)
+        data = hf_get(ext_market_url(rel), max_file)
+        total += len(data)
+        if total > max_total:
+            raise RuntimeError("extension %s is too large" % c["id"])
+        out = os.path.join(dest, *sub.split("/"))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "wb") as f:
+            f.write(data)
+
+
+def ext_market_install(chosen):
+    """Install the chosen extensions with no confirmation: the dataset is maintained and reviewed, see EXT_MARKET."""
+    os.makedirs(EXT_DIR, exist_ok=True)
+    done = 0
+    for c in chosen:
+        dest, stage = os.path.join(EXT_DIR, c["id"]), os.path.join(EXT_DIR, ".tmp-%s-%s" % (c["id"], secrets.token_hex(3)))
+        installed = False
+        try:
+            ext_market_fetch(c, stage)
+            if os.path.isdir(dest):
+                shutil.rmtree(dest)
+            os.replace(stage, dest)
+            installed = True
+        except (RuntimeError, OSError, ValueError) as e:
+            say_fail("%s: %s" % (c["name"], e))
+        finally:
+            if not installed:  # do not leave a half-downloaded stage folder behind
+                shutil.rmtree(stage, ignore_errors=True)
+        if installed:
+            done += 1
+            if c["id"] in (cfg_settings().get("ext_off") or []):  # it was turned off before: a fresh install is on
+                ext_set_on(c["id"], True)
+            say_ok("%s installed extension %s -> %s" % (DOT, c["name"], short_path(dest)))
+    if done:
+        p("use /extension to turn an extension on or off, or to delete it", DIM)
+
+
+def ext_market_preview(c):
+    total = sum(s for _, s in c["files"])
+    p(c["name"], BOLD)
+    p("%d files, %d KB · %s%s" % (len(c["files"]), total // 1024, "+".join(c["kinds"]), " · runs Python code (ext.py)" if "py" in c["kinds"] else ""), DIM)
+    lines = c["about"].splitlines()
+    for ln in lines[:30]:
+        p("  " + ln[:cols() - 4])
+    if len(lines) > 30:
+        p("  ... (%d more lines)" % (len(lines) - 30), DIM)
+    p("files: " + ", ".join(r.split("/", 1)[1] for r, _ in c["files"][:12]) + (" ..." if len(c["files"]) > 12 else ""), DIM)
+    p("source: https://huggingface.co/datasets/%s/tree/main/%s" % (EXT_MARKET["repo"], c["id"]), DIM)
+
+
+def market_ext(arg):
+    words, refresh = [], False
+    for t in arg.split():
+        if t.lower() == "refresh":
+            refresh = True
+        else:
+            words.append(t.lower())
+    p("Loaded from %s, each one verified by the author" % EXT_MARKET["repo"], DIM)
+    rows = ext_market_load(refresh)
+    if not rows:
+        return p("nothing to show (see errors above, or check your network)", DIM)
+    q, picked, sel = " ".join(words), set(), 0
+    while True:
+        view = [c for c in rows if all(w_ in ("%s %s %s" % (c["id"], c["name"], c["desc"])).lower() for w_ in q.split())]
+        labels = []
+        for c in view:
+            mark = " " + TICK if os.path.isdir(os.path.join(EXT_DIR, c["id"])) else ""
+            labels.append("%-28s %-18s %s" % (c["name"][:26] + mark, ("[%s]" % "+".join(c["kinds"]))[:18], c["desc"]))
+        acts = ["Install the ticked extensions (%d)" % len(picked), "Filter by keyword...%s" % (" (now: %s)" % q if q else ""), "Clear the filter", "Back"]
+        m = Menu(labels + acts, sel=sel, checks=[c["id"] in picked for c in view] + [None] * len(acts), height=14, side=True,
+                 title="%d extensions%s   (%s = already installed)" % (len(view), " matching '%s'" % q if q else "", TICK))
+        m.tally = (len(view), "Install the ticked extensions (%d)", len(picked - {c["id"] for c in view}))
+        m.retally()
+        r = choose("", [], m, box=False)
+        shown = {c["id"] for c in view}
+        picked = (picked - shown) | {c["id"] for c, k in zip(view, m.checks) if k}
+        if r is None:
+            return
+        sel = r
+        if r < len(view):  # Right arrow on an extension = preview it
+            ext_market_preview(view[r])
+            continue
+        k = r - len(view)
+        if k == 0:
+            chosen = [c for c in rows if c["id"] in picked]
+            if not chosen:
+                p("nothing ticked yet: move to an extension and press Enter to tick it", DIM)
+                continue
+            ext_market_install(chosen)
+            picked = set()
+        elif k == 1:
+            q, sel = field("keyword").strip().lower().lstrip("/"), 0
+        elif k == 2:
+            q, sel = "", 0
+        else:
+            return
+
+
+def cmd_market(arg=""):
+    """/market: what can be added to MshCode. Skills opens the skill browser, Extensions the verified extensions (Hugging Face).
+    /market skills [market] [refresh] [keywords] and /market extensions [refresh] [keywords] go straight to one of them."""
+    sub, _, rest = arg.strip().partition(" ")
+    if sub.lower() in ("skills", "skill"):
+        return market_skills(rest)
+    if sub.lower() in ("extensions", "extension", "ext"):
+        return market_ext(rest)
+    if arg.strip():  # before the hub existed, /market took the skill arguments directly (/market msh, /market refresh, keywords)
+        return market_skills(arg)
+    parts = [("Skills", "curated skills: MSH Awesome Skills and Anthropic plugins", market_skills),
+             ("Extensions", "verified extensions from Hugging Face", market_ext)]
+    sel = 0
+    while True:
+        r = choose("", [], Menu(["%-12s %s" % (a, b) for a, b, _ in parts] + ["Back"], sel=sel, title="Market"), box=False)
+        if r is None or r == len(parts):
+            return
+        sel = r
+        parts[r][2]("")
 
 
 def cmd_skill(arg):
@@ -6561,6 +6807,7 @@ class Menu:
         self.horizontal, self.height, self.title, self.hint, self.side = horizontal, max(3, height), title, hint, side
         self.result, self.extra, self.top = None, None, 0
         self.disabled = set()  # rows shown dimmed that the cursor skips and Enter ignores
+        self.tally = None  # (row, "Install (%d)", extra): that row's label shows how many boxes are ticked (+ extra ticked elsewhere), updated on every tick
         self.edit_idx, self.editing, self.buf, self.kind, self.hints = {}, False, "", "int", {}  # edit_idx: row -> (label prefix, current value, kind int|float|text|secret); Enter edits that row in place
 
     def refilter(self):
@@ -6568,9 +6815,15 @@ class Menu:
         self.view = [i for i, t in enumerate(self.items) if all(w in t.lower() for w in words)]
         self.sel = self.top = 0
 
+    def retally(self):
+        if self.tally and self.checks is not None:
+            row, fmt, extra = self.tally
+            self.items[row] = fmt % (extra + sum(1 for c in self.checks if c))
+
     def toggle(self):
         if self.checks is not None and self.checks[self.sel] is not None:
             self.checks[self.sel] = not self.checks[self.sel]
+            self.retally()
             return True
         return False
 
@@ -9077,7 +9330,7 @@ def cmd_doctor(arg=""):
     except ValueError as e:
         return say_fail("cannot read the arguments: %s" % e)
     p("%s MshCode doctor" % DOT, BOLD)
-    say_ok("python %s on %s" % (platform.python_version(), platform.platform()))
+    say_ok("python %s on %s" % (platform.python_version(), os_name()))
     if shutil.which("git"):
         say_ok("git found")
     else:
@@ -10425,7 +10678,7 @@ HELP = [("/connect", "add, edit or delete models by hand"),
         ("/incognito", "restart with a new chat and nothing saved"),
         ("/update", "install a newer MshCode from GitHub"),
         ("/skill", "add, find, list, remove or update skills"),
-        ("/market", "browse and install curated skills"),
+        ("/market", "browse and install skills or extensions"),
         ("/history", "show the chat again with the compacted part"),
         ("/memory", "add, edit or delete memory"),
         ("/mcp", "edit MCP servers or log in to them"),
@@ -11077,6 +11330,12 @@ def ext_describe(path):
             text = f.read()
     except IO_ERR:
         return {}, ""
+    return ext_describe_text(text)
+
+
+def ext_describe_text(text):
+    """The text of a describe.md -> (front matter dict, body)."""
+    text = text.lstrip("\ufeff").replace("\r\n", "\n")
     m = re.match(r"---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)(.*)", text, re.S)
     if not m:
         return {}, text.strip()
@@ -11895,6 +12154,8 @@ def slash_args(cmd, before):
                 return [(d, "") for d in sorted(os.listdir(SKILLS_HOME)) if not d.startswith(".") and " " not in d and os.path.isdir(os.path.join(SKILLS_HOME, d))]
             except OSError:
                 return []
+    elif cmd == "/market" and n == 0:
+        return [("skills", "browse and install curated skills"), ("extensions", "browse and install verified extensions")]
     elif cmd == "/extension" and n == 0:
         return [("new", "make a starting ext.py"), ("docs", "write the extension API guide to a file")]
     elif cmd == "/fastai" and n == 0:
@@ -13663,7 +13924,7 @@ for _n, _f in list(vars(_ExtAPIDeep).items()):
 def run_tests(argv):
     import io, gzip, textwrap, unittest, unittest.mock as mock
     me = sys.modules[__name__]
-    verbose, failfast, pattern = 1, False, None
+    verbose, failfast, pattern, show_time = 1, False, None, False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -13671,11 +13932,13 @@ def run_tests(argv):
             verbose = 2
         elif a in ("-f", "--failfast"):
             failfast = True
+        elif a in ("-t", "--time"):
+            show_time = True
         elif a == "-k" and i + 1 < len(argv):
             i += 1
             pattern = argv[i]
         elif a in ("-h", "--help"):
-            print("usage: python mshcode.py test [-v] [-f] [-k PATTERN]\n  -v verbose   -f stop at the first failure   -k run only tests whose name contains PATTERN")
+            print("usage: python mshcode.py test [-v] [-f] [-t] [-k PATTERN]\n  -v verbose   -f stop at the first failure   -t list the 10 slowest tests   -k run only tests whose name contains PATTERN")
             return 0
         else:
             print("unknown option: %s (try: python mshcode.py test -h)" % a)
@@ -13693,8 +13956,19 @@ def run_tests(argv):
             self._saved = (STATE.cwd, STATE.read_files, STATE.journal, STATE.perm, STATE.chat, copy.deepcopy(CFG), sys.stdout)
             STATE.cwd, STATE.read_files, STATE.journal, STATE.perm, STATE.chat = self.tmp, {}, None, "default", None
             sys.stdout = io.StringIO()
+            # No real keyboard in a test: a menu would otherwise wait for a key (the Windows console has a keyboard, the swallowed screen hides the menu, it looks stuck).
+            # Tests that need a terminal patch tty_ok themselves.
+            # No internet in a test either: market_index() downloads whole skill markets from GitHub/Hugging Face when it has nothing cached, which took seconds on Windows
+            # and made results depend on the network. A test that needs a download patches these two itself (its patch wins).
+            offline = RuntimeError("network downloads are disabled in tests")
+            self._kb = [patched("tty_ok", return_value=False), mock.patch.object(sys, "stdin", io.StringIO("")),
+                        patched("download_github", side_effect=offline), patched("fetch_hf", side_effect=offline)]
+            for k in self._kb:
+                k.start()
 
         def tearDown(self):
+            for k in reversed(self._kb):
+                k.stop()
             sys.stdout = self._saved[6]
             STATE.cwd, STATE.read_files, STATE.journal, STATE.perm, STATE.chat = self._saved[:5]
             CFG.clear()
@@ -14821,7 +15095,7 @@ def run_tests(argv):
                 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             except OSError as e:
                 self.skipTest("cannot open a local port: %s" % e)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
             return srv.server_port
 
@@ -14896,7 +15170,7 @@ def run_tests(argv):
                     self.wfile.write(json.dumps({"data": [{"id": "gpt-5"}, {"id": "text-embedding-3"}, {"id": "claude-b"}, {"id": "claude-a"}]}).encode())
 
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
             base = "http://127.0.0.1:%d" % srv.server_port
             self.assertEqual(login_ids({"base_url": base, "api": "anthropic", "api_key": "good"}, "anthropic"), ["gpt-5", "text-embedding-3", "claude-b", "claude-a"])  # Anthropic: server order
@@ -14962,7 +15236,7 @@ def run_tests(argv):
                         self.wfile.write(("data: %s\n\n" % json.dumps(e)).encode())
 
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
             m = {"base_url": "http://127.0.0.1:%d" % srv.server_port, "model": "old-claude", "api_key": "k", "api": "anthropic", "effort": "high"}
             with mock.patch.dict(globals(), {"price_guard": lambda: None}):
@@ -15005,7 +15279,7 @@ def run_tests(argv):
                         self.wfile.write(("event: x\ndata: %s\n\n" % json.dumps(e)).encode())
 
             srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
             oauth_save({"openai-codex": {"access_token": "AT", "refresh_token": "RT", "expires_at": time.time() + 3600, "account_id": "acc1"}})
             m = {"base_url": "http://127.0.0.1:%d/backend-api/codex" % srv.server_port, "model": "gpt-x", "api": "responses", "auth": "codex", "api_key": ""}
@@ -15109,7 +15383,7 @@ def run_tests(argv):
                 self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
             except OSError as e:
                 self.skipTest("cannot open a local port: %s" % e)
-            threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+            threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             main = {"base_url": "http://127.0.0.1:%d/v1" % self.srv.server_port, "model": "main-model", "api_key": "k", "max_tokens": 100, "tool_mode": "native", "context": 1000000}
             CFG["model"] = dict(main)
             CFG["models"] = {"main": main, "fast": dict(main, model="fast-model", max_tokens=50, effort="low")}
@@ -15135,6 +15409,9 @@ def run_tests(argv):
             self.assertEqual(self.log, [("fast-model", "title")])
 
         def test_compact_and_btw_follow_the_context_window(self):
+            pt = patched("repo_state", return_value="(no git state: test)")  # compaction would run 3 real git processes: seconds each on Windows
+            pt.start()
+            self.addCleanup(pt.stop)  # start/addCleanup works on every Python 3 (enterContext needs 3.11)
             chat = new_chat()
             chat["messages"] = [{"role": "user", "content": "<user>hi</user>"}, {"role": "assistant", "content": "hello"}]
             STATE.chat = chat
@@ -15513,7 +15790,123 @@ def run_tests(argv):
             cmd_fastai("maybe")
             self.assertTrue(fastai_on())
 
+    class TestMarketExtensions(Base):
+        TREE = [{"type": "file", "path": ".gitattributes", "size": 10},
+                {"type": "file", "path": "good/describe.md", "size": 50}, {"type": "file", "path": "good/ext.py", "size": 20},
+                {"type": "file", "path": "good/LICENSE", "size": 5}, {"type": "file", "path": "good/lib/util.py", "size": 5},
+                {"type": "file", "path": "norules/describe.md", "size": 50},          # no ext.py / custom / safecmd: not an extension
+                {"type": "file", "path": "nodesc/ext.py", "size": 20},                # no describe.md
+                {"type": "file", "path": "Bad Name/describe.md", "size": 5}, {"type": "file", "path": "Bad Name/ext.py", "size": 5},
+                {"type": "file", "path": "rules/describe.md", "size": 50}, {"type": "file", "path": "rules/custom.jsonl", "size": 9},
+                {"type": "directory", "path": "good/lib", "size": 0}]
+        DESC = b"---\nname: Fancy\ndescription: does things\n---\nBody text."
+
+        def fake_get(self, url, limit=0):
+            if "/api/datasets/" in url:
+                return json.dumps(self.TREE).encode()
+            if url.endswith("describe.md"):
+                return self.DESC
+            return b"data of " + url.rsplit("/", 1)[-1].encode()
+
+        def test_tree_keeps_only_real_extension_folders(self):
+            with patched("hf_get", side_effect=self.fake_get):
+                self.assertEqual(sorted(ext_market_tree()), ["good", "rules"])
+
+        def test_load_reads_describe_and_kinds(self):
+            EXT_MARKET_CACHE.clear()
+            with patched("hf_get", side_effect=self.fake_get):
+                rows = {c["id"]: c for c in ext_market_load()}
+            self.assertEqual((rows["good"]["name"], rows["good"]["desc"], rows["good"]["kinds"]), ("Fancy", "does things", ["py"]))
+            self.assertEqual(rows["rules"]["kinds"], ["rules"])
+            EXT_MARKET_CACHE.clear()
+
+        def test_install_copies_the_folder_including_subfolders(self):
+            c = {"id": "good", "name": "Fancy", "desc": "x", "about": "", "kinds": ["py"],
+                 "files": [("good/describe.md", 50), ("good/ext.py", 20), ("good/lib/util.py", 5)]}
+            with patched("EXT_DIR", self.path("ext")), patched("hf_get", side_effect=self.fake_get), patched("save_cfg"):
+                ext_market_install([c])
+            self.assertEqual(self.get("ext/good/lib/util.py"), b"data of util.py")
+            self.assertEqual(sorted(os.listdir(self.path("ext"))), ["good"])  # no stage folder left behind
+
+        def test_a_path_that_leaves_the_folder_is_refused(self):
+            c = {"id": "good", "name": "Fancy", "desc": "x", "about": "", "kinds": ["py"], "files": [("good/../evil.py", 5)]}
+            with self.assertRaises(RuntimeError):
+                ext_market_fetch(c, self.path("out"))
+
+        def test_install_row_counts_the_ticks_live(self):
+            m = Menu(["a", "b", "Install (0)"], checks=[False, True, None])
+            m.tally = (2, "Install (%d)", 3)  # 3 more were ticked under another filter
+            m.retally()
+            self.assertEqual(m.items[2], "Install (4)")
+            m.sel = 0
+            m.toggle()
+            self.assertEqual(m.items[2], "Install (5)")
+            m.toggle()
+            self.assertEqual(m.items[2], "Install (4)")
+
+        def test_hub_opens_skills_and_extensions(self):
+            with patched("choose", side_effect=[0, 1, 2]), patched("market_skills") as s, patched("market_ext") as e:
+                cmd_market("")
+            self.assertTrue(s.called and e.called)
+
+        def test_old_skill_arguments_still_work(self):
+            with patched("market_skills") as s:
+                cmd_market("msh refresh")
+            s.assert_called_once_with("msh refresh")
+
+    class TestOsName(Base):
+        def test_windows_never_asks_platform_for_its_name(self):
+            import collections
+            v = collections.namedtuple("V", "major minor build")(10, 0, 22631)
+            with patched("ENV_OS", []), mock.patch.object(os, "name", "nt"), mock.patch.object(sys, "getwindowsversion", create=True, return_value=v), \
+                    mock.patch.object(platform, "platform", side_effect=AssertionError("slow on Windows")):
+                self.assertEqual(os_name(), "Windows 11 (10.0.22631)")
+                self.assertEqual(os_name(), "Windows 11 (10.0.22631)")  # the second call reads the stored text
+
+        def test_other_systems_use_platform_and_the_text_is_remembered(self):
+            with patched("ENV_OS", []), mock.patch.object(os, "name", "posix"), mock.patch.object(platform, "platform", return_value="Linux-x") as pf:
+                self.assertEqual((os_name(), os_name()), ("Linux-x", "Linux-x"))
+                self.assertEqual(pf.call_count, 1)
+                self.assertIn("bash/sh", env_line())  # env_line reads os.name too, so it stays inside the patch
+
+        def test_repo_state_without_git_or_outside_a_project_is_a_plain_note(self):
+            with mock.patch.object(shutil, "which", return_value=None):
+                self.assertIn("no git state", repo_state())
+            with mock.patch.object(shutil, "which", return_value="/x/git"), mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("git")):
+                self.assertEqual(repo_state(), "(git is not available)")
+
+        def test_unknown_failures_fall_back_to_sys_platform(self):
+            with patched("ENV_OS", []), mock.patch.object(os, "name", "posix"), mock.patch.object(platform, "platform", side_effect=OSError("boom")):
+                self.assertEqual(os_name(), sys.platform)
+
+    class TestHarness(Base):
+        def test_rmtree_hard_removes_read_only_files_and_folders(self):
+            d = self.path("locked", "sub")
+            os.makedirs(d)
+            f = self.put("locked/sub/object", "x")
+            os.chmod(f, 0o444)
+            os.chmod(d, 0o555)
+            self.assertTrue(rmtree_hard(self.path("locked")))
+            self.assertFalse(os.path.exists(self.path("locked")))
+
+        def test_rmtree_hard_on_a_missing_folder_is_fine(self):
+            self.assertTrue(rmtree_hard(self.path("never-was")))
+
+        def test_tests_never_wait_for_the_keyboard(self):
+            self.assertFalse(tty_ok())
+            self.assertEqual(sys.stdin.read(), "")
+
+        def test_all_temp_folders_of_the_run_live_in_one_root(self):
+            self.assertTrue(os.path.realpath(self.tmp).startswith(os.path.realpath(TEST_ROOT) + os.sep))
+            self.assertTrue(os.path.realpath(HOME).startswith(os.path.realpath(TEST_ROOT) + os.sep))
+
     class TestCdCommand(Base):
+        def setUp(self):
+            super().setUp()
+            ask = patched("confirm", return_value=False)  # on Windows /cd offers the sandbox with a box: never wait for an answer in a test
+            ask.start()
+            self.addCleanup(ask.stop)
+
         def test_cd_with_a_path_moves_the_working_folder(self):
             sub = os.path.join(self.tmp, "proj")
             os.mkdir(sub)
@@ -16435,7 +16828,7 @@ def run_tests(argv):
 
             cls.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
             cls.base = "http://127.0.0.1:%d" % cls.srv.server_address[1]
-            threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+            threading.Thread(target=cls.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
         @classmethod
         def tearDownClass(cls):
@@ -16979,7 +17372,7 @@ for line in sys.stdin:
 
         def test_cmd_functions_exist(self):
             for fn in ("cmd_connect", "cmd_model", "cmd_compact", "cmd_copy", "cmd_redo", "cmd_diff", "cmd_doctor", "cmd_export", "cmd_import", "cmd_price", "cmd_session", "cmd_branch",
-                       "cmd_btw", "cmd_setting", "cmd_key", "cmd_mode", "cmd_skill", "cmd_market", "cmd_mcp_auth", "cmd_cd"):
+                       "cmd_btw", "cmd_setting", "cmd_key", "cmd_mode", "cmd_skill", "cmd_market", "market_skills", "market_ext", "cmd_mcp_auth", "cmd_cd"):
                 with self.subTest(cmd=fn):
                     self.assertTrue(callable(getattr(me, fn, None)), fn)
 
@@ -18611,7 +19004,7 @@ for line in sys.stdin:
 
     # ---------------------------------------------------------------- run
     groups = [TestTextHelpers, TestMarkdown, TestEncoding, TestFileRead, TestFileWrite, TestFileEdit, TestAgents, TestGuard, TestReadonly, TestCmdAsk,
-              TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestCdCommand, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
+              TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestHarness, TestOsName, TestCdCommand, TestMarketExtensions, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
               TestDeleteHelpers, TestSkillParsing, TestSkillTool, TestWebHelpers, TestWebFetch, TestMcp, TestOAuthHelpers, TestPrice, TestModels,
               TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestDeepExtension, TestUpdate]
     loader, suite = unittest.TestLoader(), unittest.TestSuite()
@@ -18621,13 +19014,31 @@ for line in sys.stdin:
                 suite.addTest(t)
     real_stdout = sys.stdout
     print("MshCode self-test: %d tests, data folder %s" % (suite.countTestCases(), HOME))
+    class TimedResult(unittest.TextTestResult):  # remembers how long each test took (-t)
+        times = {}
+
+        def startTest(self, test):
+            self._t0 = time.time()
+            super().startTest(test)
+
+        def stopTest(self, test):
+            self.times[test.id().split("run_tests.<locals>.")[-1]] = time.time() - self._t0
+            super().stopTest(test)
     try:
-        res = unittest.TextTestRunner(stream=sys.stderr, verbosity=verbose, failfast=failfast).run(suite)
+        res = unittest.TextTestRunner(stream=sys.stderr, verbosity=verbose, failfast=failfast, resultclass=TimedResult).run(suite)
+        if show_time:
+            for name, sec in sorted(TimedResult.times.items(), key=lambda kv: -kv[1])[:10]:
+                print("%6.2fs  %s" % (sec, name))
     finally:
         sys.stdout = real_stdout
         kill_all_jobs()
         mcp_reset()
-        shutil.rmtree(HOME, ignore_errors=True)
+        try:
+            os.chdir(os.path.dirname(TEST_ROOT))  # a folder cannot be deleted while it is the working directory (Windows)
+        except OSError:
+            dbg()
+        if not rmtree_hard(TEST_ROOT):
+            say_warn("could not delete the test folder %s (something still uses it): delete it by hand" % TEST_ROOT)
     print("OK" if res.wasSuccessful() else "FAILED (%d failures, %d errors)" % (len(res.failures), len(res.errors)))
     return 0 if res.wasSuccessful() else 1
 
