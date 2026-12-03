@@ -740,7 +740,7 @@ def run_shortcut(name):
         nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else None
         CFG["model"]["effort"] = nxt
         save_cfg()
-        p("%s effort: %s" % (DOT, nxt or "(not set)"), DIM)
+        p("%s Switched effort to %s" % (DOT, nxt or "not set"), DIM)
     return True
 
 
@@ -4401,7 +4401,7 @@ def skill_add(arg):
                 return say_fail("no matching skill. This source has: %s" % ", ".join(c["name"] for c in found))
         elif len(found) > 1 and "--all" not in flags and "*" not in want:
             n = len(found)
-            m = Menu(["%-26s %s" % (c["name"], c["desc"][:80]) for c in found] + ["Install the ticked skills", "Install all", "Cancel"],
+            m = Menu(["%-26s %s" % (c["name"], c["desc"][:80]) for c in found] + ["Install the ticked skills", "Install all", "Back"],
                      checks=[False] * n + [None] * 3, height=12, title="Skills in this source (%d)" % n)
             r = choose("", [], m, box=False)
             if r is None or r == n + 2:
@@ -4474,7 +4474,7 @@ def skill_find(q):
             rows.append((source, str(slug), inst))
     if not rows:
         return p("no results for '%s'" % q, DIM)
-    m = Menu(["%s@%s%s" % (source, slug, "  %s installs" % inst if inst else "") for source, slug, inst in rows] + ["Cancel"], height=12, title="Results for '%s'" % q)
+    m = Menu(["%s@%s%s" % (source, slug, "  %s installs" % inst if inst else "") for source, slug, inst in rows] + ["Back"], height=12, title="Results for '%s'" % q)
     r = choose("", [], m, box=False)
     if r is not None and r < len(rows):
         skill_add("%s@%s" % rows[r][:2])
@@ -4701,7 +4701,7 @@ def cmd_market(arg):
             mark = " " + TICK if os.path.isdir(os.path.join(SKILLS_HOME, c["name"])) else ""
             labels.append("%-28s %-18s %s" % (c["name"][:26] + mark, tag[:18], c["desc"]))
         acts = ["Install the ticked skills (%d)" % len(picked), "Install all %d shown" % len(view),
-                "Filter by keyword...%s" % (" (now: %s)" % q if q else ""), "Clear the filter", "Exit"]
+                "Filter by keyword...%s" % (" (now: %s)" % q if q else ""), "Clear the filter", "Back"]
         m = Menu(labels + acts, sel=sel, checks=[c["name"] in picked for c in view] + [None] * len(acts), height=14, side=True,
                  title="%d skills%s   (%s = already installed)" % (len(view), " matching '%s'" % q if q else "", TICK))
         r = choose("", [], m, box=False)
@@ -6674,8 +6674,8 @@ class Menu:
         if self.horizontal:
             return "%s move · Enter confirm · Esc cancel" % ARR_LR
         if self.checks is not None:
-            return "%s move · Enter ticks a box or runs an action%s · Esc cancel" % (ARR_UD, " · Right = preview" if self.side else "")
-        return "%s move · Enter select · Esc cancel" % ARR_UD
+            return "%s move · Enter ticks a box or runs an action%s · Esc back" % (ARR_UD, " · Right = preview" if self.side else "")
+        return "%s move · Enter select · Esc back" % ARR_UD
 
     def rows(self):
         """The lines to draw (the count never changes while the menu is open)."""
@@ -6788,10 +6788,10 @@ def choose(title, lines, m, stop=None, box=True):
 
 def ask_pick(label, cur, options, allow_unset=False):
     """Pick one value from a short list with the arrows. Esc keeps the current value; '(not set)' (when allowed) returns None."""
-    items = list(options) + (["(not set)"] if allow_unset else [])
+    items = list(options) + (["(not set)"] if allow_unset else []) + ["Back"]
     sel = options.index(cur) if cur in options else len(options) if allow_unset else 0
     r = choose("", [], Menu(items, sel=sel, title="%s [now: %s]" % (label, cur if cur not in (None, "") else "not set")), box=False)
-    if r is None:
+    if r is None or r == len(items) - 1:
         return cur
     return options[r] if r < len(options) else None
 
@@ -6907,7 +6907,7 @@ def tool_request(a):
         chosen, perm = items, False
     else:
         n = len(items)
-        m = Menu(rows + ["Delete the ticked ones (move to trash)", "Delete the ticked ones permanently", "Cancel"], checks=[True] * n + [None] * 3, sel=n, height=10)
+        m = Menu(rows + ["Delete the ticked ones (move to trash)", "Delete the ticked ones permanently", "Back"], checks=[True] * n + [None] * 3, sel=n, height=10)
         r = choose("The AI wants to delete %d items" % n, (["reason: " + why] if why else []), m)
         if r is None or r == n + 2:
             return "the user cancelled: nothing was deleted."
@@ -8392,7 +8392,7 @@ def edit_model(m):
     sel, wd = 0, max(len(f[0]) for f in MODEL_FIELDS)
     while True:
         labels = ["%-*s  %s" % (wd, lb, model_value(m, key, kind)) for lb, key, kind, _ in MODEL_FIELDS]
-        mn = Menu(labels + ["Done"], sel=sel, title="Model configuration", hint="%s move · Enter edits · Esc done" % ARR_UD)
+        mn = Menu(labels + ["Back"], sel=sel, title="Model configuration", hint="%s move · Enter edits · Esc back" % ARR_UD)
         for i, (lb, key, kind, hint) in enumerate(MODEL_FIELDS):
             mn.hints[i] = hint
             if isinstance(kind, str):
@@ -8432,7 +8432,7 @@ def cmd_connect(arg=""):
     while True:
         names = list(models)
         labels = ["%s %-24s %s" % ("*" if same(models[n], CFG["model"]) else " ", n, models[n].get("base_url", "")) for n in names]
-        m = Menu(labels + ["+ Add a new model", "Exit"], sel=sel, title="Saved models (%d)   * = in use" % len(names), height=12, search=True)
+        m = Menu(labels + ["+ Add a new model", "Back"], sel=sel, title="Saved models (%d)   * = in use" % len(names), height=12, search=True)
         r = choose("", [], m, box=False)
         if r is None or r == len(names) + 1:
             return save_cfg()
@@ -8567,12 +8567,38 @@ def manage(title, store_name, kind):
         store = CFG[store_name]
         names = list(store)
         labels = ["%-18s %s" % (k, first_line(v) if kind == "text" else v["target"] + ("  [has key]" if v.get("key") else "") + oauth_tag(k, v)) for k, v in store.items()]
-        m = Menu(labels + ["+ Add new", "Exit"], sel=sel, title="%s (%d)" % (title, len(store)), height=12)
+        files = [v for k, v in local_skills(force=True).items() if k not in store] if store_name == "skills" else []  # installed by /market or /skill add, or found in a skills folder
+        labels += ["%-18s %s" % (v["name"], v["desc"][:80]) for v in files]
+        total = len(names) + len(files)
+        m = Menu(labels + ["+ Add new", "Back"], sel=sel, title="%s (%d)" % (title, total), height=12, search=total > 12)
         r = choose("", [], m, box=False)
-        if r is None or r == len(names) + 1:
+        if r is None or r == total + 1:
             return
         sel = r
-        manage_form(title, store_name, kind, None if r == len(names) else names[r])
+        if len(names) <= r < total:
+            skill_file_menu(files[r - len(names)])
+            continue
+        manage_form(title, store_name, kind, None if r == total else names[r])
+
+
+def skill_file_menu(v):
+    """A skill that lives in a folder (installed with /market or /skill add, or found in a skills folder): read it or remove it."""
+    own = os.path.dirname(v["dir"]) == os.path.abspath(SKILLS_HOME)
+    acts = ["Read"] + (["Remove"] if own else []) + ["Back"]
+    a = choose("", [], Menu(acts, title="%s   %s" % (v["name"], short_path(v["dir"]))), box=False)
+    label = acts[a] if a is not None else "Back"
+    if label == "Read":
+        try:
+            with open(os.path.join(v["dir"], "SKILL.md"), encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            return say_fail("cannot read: %s" % e)
+        for ln in lines[:40]:
+            p("  " + ln[:cols() - 4])
+        if len(lines) > 40:
+            p("  ... %d more lines" % (len(lines) - 40), DIM)
+    elif label == "Remove":
+        skill_remove(v["name"])
 
 
 def repo_state():
@@ -8612,8 +8638,8 @@ def fastai_pick_model():
     names = list(models)
     labels = ["%s %-24s %s" % ("*" if saved and saved[0] == n else " ", n, models[n].get("base_url", "")) for n in names]
     sel = names.index(saved[0]) if saved else 0
-    r = choose("", [], Menu(labels + ["(none)"], sel=sel, title="Fast AI model (%d)   * = in use" % len(names), height=12, search=True), box=False)
-    if r is None:
+    r = choose("", [], Menu(labels + ["(none)", "Back"], sel=sel, title="Fast AI model (%d)   * = in use" % len(names), height=12, search=True), box=False)
+    if r is None or r == len(names) + 1:
         return
     CFG.pop("fastai_model", None)  # the old spelling of the key
     CFG["FastAI-Model"] = names[r] if r < len(names) else ""
@@ -8643,7 +8669,7 @@ def cmd_fastai(arg=""):
         saved = fastai_saved()
         rows = [("on/off", "on" if fastai_on() else "off"), ("model", saved[0] if saved else "(not set)")]
         wd = max(len(k) for k, _ in rows)
-        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Exit"], sel=sel, title="Fast AI", hint="%s move · Enter changes · Esc exit" % ARR_UD)
+        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Fast AI", hint="%s move · Enter changes · Esc back" % ARR_UD)
         r = choose("", [], m, box=False)
         if r is None or r == len(rows):
             return
@@ -8658,8 +8684,8 @@ def sub_new():
     if not names:
         return say_fail("every saved model is already a Sub-Agent model" if models else "no saved model yet: add one with /connect or /login first")
     labels = ["%-24s %s" % (n, models[n].get("base_url", "")) for n in names]
-    r = choose("", [], Menu(labels, title="New Sub-Agent model (%d)" % len(names), height=12, search=True), box=False)
-    if r is None:
+    r = choose("", [], Menu(labels + ["Back"], title="New Sub-Agent model (%d)" % len(names), height=12, search=True), box=False)
+    if r is None or r == len(names):
         return
     m = models[names[r]]
     m["sub"] = True
@@ -8765,7 +8791,7 @@ def cmd_sub(arg=""):
         rows = [("new", "add a model as Sub-Agent"), ("model", "%d callable" % len(sub_models_all())), ("session", "%d in this chat" % len(SUBS)),
                 ("on/off", "on" if sub_on() else "off")]
         wd = max(len(k) for k, _ in rows)
-        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Exit"], sel=sel, title="Sub-Agents", hint="%s move · Enter opens · Esc exit" % ARR_UD)
+        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Sub-Agents", hint="%s move · Enter opens · Esc back" % ARR_UD)
         r = choose("", [], m, box=False)
         if r is None or r == len(rows):
             return
@@ -9341,7 +9367,7 @@ def cmd_price(chat, arg=""):
           % (name, "" if _ORP["m"] else " (price list not loaded)"), DIM)
     s = arg.strip()[:1]
     if s not in ("1", "2", "3"):
-        r = choose("", [], Menu(["Total of all chats", "Set a maximum for this chat", "Clear the saved spending", "Exit"], title="Price"), box=False)
+        r = choose("", [], Menu(["Total of all chats", "Set a maximum for this chat", "Clear the saved spending", "Back"], title="Price"), box=False)
         s = str(r + 1) if r is not None and r < 3 else ""
     if s == "1":
         p("All chats together: %s (%d chats)" % (fmt_usd(price_total()), len(price_chats())), ACC)
@@ -9718,7 +9744,7 @@ def cmd_project(chat, arg=""):
     sel = 0
     while True:
         rows = project_list()
-        r = choose("", [], Menu([project_label(*x) for x in rows] + ["+ New project", "Exit"], sel=sel, title="Projects (%d)" % len(rows), height=12, search=True), box=False)
+        r = choose("", [], Menu([project_label(*x) for x in rows] + ["+ New project", "Back"], sel=sel, title="Projects (%d)" % len(rows), height=12, search=True), box=False)
         if r is None or r == len(rows) + 1:
             return chat
         sel = r
@@ -9804,7 +9830,7 @@ def cmd_session(chat, arg=""):
                                                  datetime.fromtimestamp(c.get("updated", 0)).strftime("%d/%m %H:%M"),
                                                  "  [pin]" if c.get("pinned") else "", ("  [waiting]" if c.get("waiting") else "  [running]" if chat_running(c) else "") + ("  [unfinished: /continue all]" if c["id"] in RESUME["ids"] else "")) for c in chats]
         extra = ["+ New chat"] if view == "all" else []
-        m = Menu(labels + extra + ["Exit"], sel=sel, title="%s (%d)   * = this chat" % (SESSION_VIEWS[view], len(chats)), height=12, search=True)
+        m = Menu(labels + extra + ["Back"], sel=sel, title="%s (%d)   * = this chat" % (SESSION_VIEWS[view], len(chats)), height=12, search=True)
         r = choose("", [], m, box=False)
         if r is None or r == len(chats) + len(extra):
             return chat
@@ -9918,10 +9944,10 @@ def provider_label(m):
 def login_pick_model(ids, cur=""):
     """Models of an account as a searchable list; the first row types a name by hand. -> the model name, or None."""
     shown = ids[:1000]
-    items = ["+ Type a model name"] + ["%s %s" % ("*" if i == cur else " ", i) for i in shown]
+    items = ["+ Type a model name"] + ["%s %s" % ("*" if i == cur else " ", i) for i in shown] + ["Back"]
     sel = 1 + shown.index(cur) if cur in shown else 1 if shown else 0
     r = choose("", [], Menu(items, sel=sel, title="Models (%d)   * = in use" % len(ids), height=12, search=True), box=False)
-    if r is None:
+    if r is None or r == len(items) - 1:
         return None
     return (field("model name").strip() or None) if r == 0 else shown[r - 1]
 
@@ -9983,8 +10009,8 @@ def cmd_model(arg=""):
         if len(accounts) == 1:
             a = accounts[0]
         else:
-            r = choose("", [], Menu([account_row(x, cur) for x in accounts], title="Accounts (%d)   * = in use" % len(accounts)), box=False)
-            if r is None:
+            r = choose("", [], Menu([account_row(x, cur) for x in accounts] + ["Back"], title="Accounts (%d)   * = in use" % len(accounts)), box=False)
+            if r is None or r == len(accounts):
                 return
             a = accounts[r]
         try:
@@ -10010,9 +10036,9 @@ def cmd_logout(arg=""):
     if not accounts:
         p("not signed in to any account (/login)", DIM)
         return
-    r = choose("", [], Menu([account_row(x, cur) for x in accounts], title="Accounts (%d)   * = in use" % len(accounts),
-                            hint="%s move · Enter sign out · Esc cancel" % ARR_UD), box=False)
-    if r is None:
+    r = choose("", [], Menu([account_row(x, cur) for x in accounts] + ["Back"], title="Accounts (%d)   * = in use" % len(accounts),
+                            hint="%s move · Enter sign out · Esc back" % ARR_UD), box=False)
+    if r is None or r == len(accounts):
         return
     a = accounts[r]
     models = CFG.setdefault("models", {})
@@ -10135,12 +10161,12 @@ def login_copilot():
 def cmd_login(arg=""):
     db, accts = oauth_load(), model_accounts()
     on = {"openai": "openai-codex" in db, "copilot": "github-copilot" in db, "openrouter": any(provider_label(x) == "OpenRouter" for x in accts)}
-    mn = Menu(["%s %s" % ("*" if on.get(x[2]) else " ", x[0]) for x in LOGIN_PROVIDERS], title="Providers (%d)   * = signed in" % len(LOGIN_PROVIDERS))
+    mn = Menu(["%s %s" % ("*" if on.get(x[2]) else " ", x[0]) for x in LOGIN_PROVIDERS] + ["Back"], title="Providers (%d)   * = signed in" % len(LOGIN_PROVIDERS))
     mn.disabled = {i for i, x in enumerate(LOGIN_PROVIDERS) if x[2] is None}
     mn.hints = {i: x[1] for i, x in enumerate(LOGIN_PROVIDERS)}
     want = next((i for i, x in enumerate(LOGIN_PROVIDERS) if x[2] and arg.strip() and x[0].lower().replace(" ", "").startswith(arg.strip().lower().replace(" ", ""))), None)
     r = want if want is not None else choose("", [], mn, box=False)
-    if r is None:
+    if r is None or r == len(LOGIN_PROVIDERS):
         return
     label, _, prov = LOGIN_PROVIDERS[r]
     try:
@@ -10389,23 +10415,41 @@ def cmd_update(chat):
         cmd_reload(chat)
 
 
-HELP = [("/connect", "models by hand: add, edit, delete (base url, key, effort...)"), ("/login", "sign in: OpenAI, OpenRouter, Github Copilot (then pick a model)"),
-        ("/model", "models available to your signed-in accounts: pick one to use"), ("/logout", "sign out of one account"),
-        ("/fastai", "Fast AI, the quick helper model: on/off, choose its model"),
-        ("/sub", "Sub-Agents: new (add a model), model (descriptions), session (this chat's), on/off (the sub tool)"),
-        ("/reload", "restart MshCode (same chat; picks up code and config changes)"), ("/incognito", "restart in incognito: new chat, current model, nothing saved (/incognito exit to leave; always | always off)"), ("/update", "check GitHub for a newer MshCode and install it (your file is backed up first)"), ("/skill", "skills: edit by hand, or add/find/list/remove/update (skills.sh, GitHub)"),
-        ("/market", "browse and install curated skills (MSH Awesome Skills, Anthropic plugins); /market <keyword>"),
-        ("/history", "show the chat again, including the compacted part (/history all, /history 50)"),
-        ("/memory", "add, edit, delete memory"), ("/mcp", "MCP servers: edit by hand, or login/logout/status (OAuth)"), ("/compact", "compact the chat into a summary"),
-        ("/copy", "copy the last answer"), ("/session", "chats: open, create, pin, rename, move to a project, branch, delete (/session waiting: unanswered permission boxes, /session running: AI working, /session pin: pinned)"), ("/project", "projects: sessions that share AGENTS.md and let the AI search each other's history (open, rename, branch, delete)"), ("/branch", "branch this chat"),
-        ("/btw", "quick question, not written into the chat (Fast AI answers with read-only tools when its context fits the chat, else the main AI without tools)"), ("/price", "money spent in this chat: totals, a maximum, clear (arrow menu)"),
-        ("/export", "save ALL data (config, keys, chats, MCP, skills, price...) into one zip: /export [path]"), ("/import", "load a zip made by /export (move to another computer): /import <path>"), ("/img", "attach the clipboard image to the next message"),
-        ("/redo", "roll back the latest turn (chat + files)"),
-        ("/diff", "files the AI created, changed or deleted in the latest turn, with +added -removed lines (/diff all: whole chat)"),
-        ("/doctor", "check the setup and run the self-tests right here (-v, -f, -k PATTERN like `python mshcode.py test`)"),
-        ("/extension", "extensions: turn on/off, details or delete; `new` / `docs` help you write one (ext.py in ~/.mshcode/extension/<name>/)"),
-        ("/goal", "a goal to pursue until it is done or honestly impossible, then a full report: /goal <goal>"),
-        ("/setting", "settings: step counts, think, shortcuts"), ("/key", "show shortcuts"), ("/mode", "show/change permission mode: ro | default | all"), ("/clear", "clear the screen"), ("/exit", "exit")]
+HELP = [("/connect", "add, edit or delete models by hand"),
+        ("/login", "sign in to OpenAI, OpenRouter or Github Copilot"),
+        ("/model", "pick a model from your signed-in accounts"),
+        ("/logout", "sign out of one account"),
+        ("/fastai", "turn the quick helper model on or off"),
+        ("/sub", "manage Sub-Agent models and sessions"),
+        ("/reload", "restart MshCode in the same chat"),
+        ("/incognito", "restart with a new chat and nothing saved"),
+        ("/update", "install a newer MshCode from GitHub"),
+        ("/skill", "add, find, list, remove or update skills"),
+        ("/market", "browse and install curated skills"),
+        ("/history", "show the chat again with the compacted part"),
+        ("/memory", "add, edit or delete memory"),
+        ("/mcp", "edit MCP servers or log in to them"),
+        ("/compact", "compact the chat into a summary"),
+        ("/copy", "copy the last answer"),
+        ("/session", "open, create, pin, rename or delete chats"),
+        ("/project", "group sessions that share AGENTS.md"),
+        ("/branch", "branch this chat"),
+        ("/btw", "ask a quick question outside the chat"),
+        ("/price", "show the money spent in this chat"),
+        ("/export", "save all data into one zip"),
+        ("/import", "load a zip made by /export"),
+        ("/img", "attach the clipboard image to the next message"),
+        ("/redo", "roll back the latest turn"),
+        ("/diff", "show the files changed in the latest turn"),
+        ("/doctor", "check the setup and run the self-tests"),
+        ("/extension", "turn extensions on or off, or write one"),
+        ("/goal", "pursue a goal until it is done"),
+        ("/setting", "change steps, think and shortcuts"),
+        ("/key", "show shortcuts"),
+        ("/cd", "choose the folder the AI works in"),
+        ("/mode", "show or change the permission mode"),
+        ("/clear", "clear the screen"),
+        ("/exit", "exit")]
 
 
 # ------------------------------------------------------------------ /setting, /key, /mode
@@ -10522,7 +10566,7 @@ def setting_tab(ti):
 def cmd_setting(arg=""):
     sel = 0
     while True:
-        r = choose("", [], Menu([n for n, _ in SETTING_TABS] + ["Exit"], sel=sel, title="Settings"), box=False)
+        r = choose("", [], Menu([n for n, _ in SETTING_TABS] + ["Back"], sel=sel, title="Settings"), box=False)
         if r is None or r == len(SETTING_TABS):
             return
         sel = r
@@ -10530,14 +10574,133 @@ def cmd_setting(arg=""):
 
 
 def cmd_key():
-    rows = [("ctrl+j", "new line in the input box (Enter sends; a paste never sends)"),
-            ("esc ×2", "stop the AI (while the AI is running)"),
-            ("shift+tab", "switch permission mode: read only > default > all permission (current: %s)" % PERM_LABEL[STATE.perm])]
-    custom = [(key_cfg(a), d + " (while the AI is running)") for a, d in KEY_ACTIONS if key_cfg(a)]
+    rows = [("ctrl+j", "new line in the input box"),
+            ("esc ×2", "stop the AI while it is running"),
+            ("shift+tab", "switch permission mode")]
+    custom = [(key_cfg(a), d + (" while the AI is running" if a == "bg" else "")) for a, d in KEY_ACTIONS if key_cfg(a)]
     for k, d in rows + custom:
         p("  %-12s %s" % (k, d), DIM)
     if not custom:
         p("  (no other shortcuts yet: /setting > Controls > shortcuts)", DIM)
+
+
+# ------------------------------------------------------------------ /cd: choose the folder the AI works in (the sandbox opens exactly that folder)
+def folder_dialog(start):
+    """Open the folder chooser of this computer. -> the chosen folder, '' when cancelled, None when there is no chooser to open."""
+    start = start if os.path.isdir(start) else os.path.expanduser("~")
+    env, title, cmds = dict(os.environ, MSH_START=start), "Choose the folder the AI works in", []
+    if os.name == "nt":
+        ps = ("Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = '%s'; "
+              "$f.SelectedPath = $env:MSH_START; if ($f.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write($f.SelectedPath) }" % title)
+        cmds.append(["powershell", "-NoProfile", "-STA", "-Command", ps])
+    elif sys.platform == "darwin":
+        cmds.append(["osascript", "-e", 'POSIX path of (choose folder with prompt "%s" default location (POSIX file (system attribute "MSH_START")))' % title])
+    elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        cmds.append(["zenity", "--file-selection", "--directory", "--title=" + title, "--filename=" + start.rstrip("/") + "/"])
+        cmds.append(["kdialog", "--getexistingdirectory", start, "--title", title])
+    if not getattr(sys, "frozen", False) and (os.name == "nt" or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        cmds.append([sys.executable, "-c", "import os, tkinter as t, tkinter.filedialog as f\nr = t.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+                     "print(f.askdirectory(initialdir=os.environ['MSH_START'], title=%r) or '')" % title])
+    for cmd in cmds:
+        if cmd[0] != sys.executable and not shutil.which(cmd[0]):
+            continue
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=1800)
+        except PROC_ERR:
+            continue
+        out = r.stdout.strip()
+        if out:
+            out = os.path.normpath(out)
+        if out and os.path.isdir(out):
+            return out
+        if not out and (r.returncode == 0 or "cancel" in r.stderr.lower() or not r.stderr.strip()):
+            return ""  # the window opened and was closed without a choice
+    return None
+
+
+def folder_browse(start):
+    """The same choice inside the terminal (no desktop, SSH, ...): go into folders with Enter, then pick 'Use this folder'. -> the folder or ''."""
+    d = os.path.abspath(start if os.path.isdir(start) else os.path.expanduser("~"))
+    while True:
+        try:
+            subs = sorted((x for x in os.listdir(d) if not x.startswith(".") and os.path.isdir(os.path.join(d, x))), key=str.lower)
+        except OSError as e:
+            say_fail("cannot read %s: %s" % (d, e))
+            subs = []
+        up = os.path.dirname(d) != d
+        items = ["Use this folder"] + (["..  one level up"] if up else []) + [x + os.sep for x in subs] + ["Back"]
+        r = choose("", [], Menu(items, title=short_path(d), height=12, search=True), box=False)
+        if r is None or r == len(items) - 1:
+            return ""
+        if r == 0:
+            return d
+        k = r - 1
+        if up and k == 0:
+            d = os.path.dirname(d)
+            continue
+        d = os.path.join(d, subs[k - (1 if up else 0)])
+
+
+def banner_sig():
+    """What the banner shows about the models: when it changes, the banner is drawn again."""
+    try:
+        return (CFG["model"].get("model"), tuple(sub_models()))
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def refresh_screen(chat, notes=()):
+    """A fresh screen: banner, the notes and warnings that belong to it, and the chat so far."""
+    clear_screen()
+    banner(chat)
+    if not INCOGNITO:
+        show_notes(list(notes) + startup_warnings())
+    if chat["messages"]:
+        show_chat(chat)
+
+
+def cmd_cd(chat, arg=""):
+    """/cd [folder]: the AI works in this folder from now on. Without a folder the system's folder chooser opens. The sandbox grants write access to exactly this folder."""
+    if chat_running(chat):
+        return say_fail("the AI is working in this chat: wait until it has finished, then use /cd")
+    arg = arg.strip().strip("\"'")
+    if arg:
+        q = os.path.expanduser(arg)
+        d = os.path.normpath(q if os.path.isabs(q) else os.path.join(STATE.cwd, q))
+        if not os.path.isdir(d):
+            return say_fail("no folder %s" % d)
+    else:
+        d = folder_dialog(STATE.cwd)
+        if d is None:
+            p("no folder window can open here: choose with the arrows", DIM)
+            d = folder_browse(STATE.cwd)
+        if not d:
+            return p("cancelled", DIM)
+    if os.path.normcase(os.path.abspath(d)) == os.path.normcase(os.path.abspath(STATE.cwd)):
+        p("already working in %s" % short_path(d), DIM)
+    else:
+        STATE.cwd = d
+        STATE.read_files.clear()
+        SKILL_CACHE["data"] = None
+        chat["cwd"] = d
+        save_chat(chat)
+        if not INCOGNITO:
+            CFG["work_dir"] = d  # the next start opens here
+            save_cfg()
+    notes = []
+    if os.name == "nt" and STATE.perm != "all" and not win_box_wanted() and not _MSHBOX_BAD and not box_root_is_home(d):  # offer the Windows sandbox for this folder
+        if _mshbox() is None:
+            if confirm("Download mshbox (Windows sandbox)?", ["from: " + MSHBOX_URL, "saved to: " + mshbox_file(), "yes = download it AND turn the sandbox on for %s" % short_path(d)]):
+                err = mshbox_download()
+                if err:
+                    notes.append(("err", "mshbox: " + err))
+                else:
+                    cfg_settings()["sandbox_win"] = True
+                    save_cfg()
+        elif confirm("Turn the sandbox on?", ["commands will only be able to write in %s" % short_path(git_root(d) or d)], yes="Turn on", no="Not now"):
+            cfg_settings()["sandbox_win"] = True
+            save_cfg()
+    refresh_screen(chat, notes)  # a fresh start in the new folder
 
 
 def cmd_mode(arg):
@@ -10548,8 +10711,8 @@ def cmd_mode(arg):
         set_perm(alias[a])
         return
     labels = ["%-15s %s%s" % (PERM_LABEL[m], PERM_INFO[m], "   <- in use" if m == STATE.perm else "") for m in PERMS]
-    r = choose("", [], Menu(labels, sel=PERMS.index(STATE.perm), title="Permission mode (Shift+Tab cycles it too)"), box=False)
-    if r is not None:
+    r = choose("", [], Menu(labels + ["Back"], sel=PERMS.index(STATE.perm), title="Permission mode, Shift+Tab cycles it too"), box=False)
+    if r is not None and r < len(PERMS):
         set_perm(PERMS[r])
 
 
@@ -10662,9 +10825,9 @@ def startup_warnings():
         hint = (" For real isolation: sudo apt install firejail" if sys.platform.startswith("linux") else
                 " For real isolation: mshbox.py or WSL + firejail" if os.name == "nt" else "")
         if cfg_settings().get("ask_cmd", True):
-            out.append(("warn", "no sandbox: the safety check is a blacklist and cannot catch every harmful command, so read each question before you allow it." + hint))
+            out.append(("warn", "the safety check is a blacklist and cannot catch every harmful command, so read each question before you allow it." + hint))
         else:
-            out.append(("err", "no sandbox and settings.ask_cmd is false: nothing asks you before a command runs, only the basic safety check stands in the way." + hint))
+            out.append(("err", "nothing asks you before a command runs, only the basic safety check stands in the way." + hint))
     here = os.path.realpath(STATE.cwd)
     if here == os.path.realpath(os.path.expanduser("~")):
         out.append(("warn", "working folder is your home folder: the AI can read and change everything in it. Start MshCode inside a project folder instead"))
@@ -10837,7 +11000,7 @@ def unfinished_chats():
 
 
 def resume_help():
-    return [("/continue", "resume the chats whose AI was cut off when MshCode closed: /continue all")] if RESUME["ids"] else []
+    return [("/continue", "resume the chats cut off when MshCode closed")] if RESUME["ids"] else []
 
 
 def cmd_continue_all(chat):
@@ -11216,8 +11379,8 @@ def cmd_extension(arg=""):
             return p("no extension yet: make a folder with custom.jsonl, safecmd.jsonl and/or ext.py (and describe.md) in %s" % short_path(EXT_DIR), DIM)
         labels = ["%-3s %-22s %s" % ("on" if e["on"] else "off", e["name"][:22], e["meta"].get("description") or first_line(e["about"], 60)) for e in exts]
         labels = [lb + ("  [%s]" % ext_py_summary(e["id"]) if e["py"] else "") for lb, e in zip(labels, exts)]
-        r = choose("", [], Menu(labels, sel=sel, title="Extensions (%d)" % len(exts), height=12, search=True), box=False)
-        if r is None:
+        r = choose("", [], Menu(labels + ["Back"], sel=sel, title="Extensions (%d)" % len(exts), height=12, search=True), box=False)
+        if r is None or r == len(exts):
             return
         sel, e = r, exts[r]
         acts = ["Turn off" if e["on"] else "Turn on"] + (["Details"] if e["py"] else []) + ["Delete", "Back"]
@@ -11408,7 +11571,8 @@ class ExtAPI:
         items = [str(x) for x in items]
         if not items:
             return None
-        return choose("", [], Menu(items, sel=sel, title=str(title), height=12, search=len(items) > 12), box=False)
+        r = choose("", [], Menu(items + ["Back"], sel=sel, title=str(title), height=12, search=len(items) > 12), box=False)
+        return None if r == len(items) else r
 
     def confirm(self, title, lines=(), yes="Allow", no="Deny"):
         """Allow / Deny box -> True or False (always True in ALL PERMISSION mode, like every other box)."""
@@ -11719,12 +11883,12 @@ def slash_args(cmd, before):
         return ext_py_args(cmd, before)
     if cmd == "/mcp":
         if n == 0:
-            return [("login", "log in to an HTTP MCP server (OAuth)"), ("logout", "forget the login"), ("status", "show the login state")]
+            return [("login", "log in to an HTTP MCP server"), ("logout", "forget the login"), ("status", "show the login state")]
         if n == 1 and last in ("login", "logout", "status"):
             return [(k, str(v.get("target", ""))[:60]) for k, v in CFG["mcp"].items() if isinstance(v, dict)]
     elif cmd == "/skill":
         if n == 0:
-            return [("add", "install a skill (folder, GitHub, skills.sh)"), ("find", "search skills"), ("list", "installed skills"),
+            return [("add", "install a skill from a folder or GitHub"), ("find", "search skills"), ("list", "installed skills"),
                     ("remove", "remove an installed skill"), ("update", "update installed skills")]
         if n == 1 and last in ("remove", "rm", "update"):
             try:
@@ -11732,9 +11896,9 @@ def slash_args(cmd, before):
             except OSError:
                 return []
     elif cmd == "/extension" and n == 0:
-        return [("new", "make a starting ext.py: /extension new <name>"), ("docs", "write the Python extension API to ~/.mshcode/extension/API.md")]
+        return [("new", "make a starting ext.py"), ("docs", "write the extension API guide to a file")]
     elif cmd == "/fastai" and n == 0:
-        return [("on", "turn Fast AI on"), ("off", "turn Fast AI off (the chosen model is kept)"), ("model", "choose the model Fast AI uses")]
+        return [("on", "turn Fast AI on"), ("off", "turn Fast AI off and keep its model"), ("model", "choose the model Fast AI uses")]
     elif cmd == "/sub" and n == 0:
         return [("new", "add a saved model as Sub-Agent"), ("model", "Sub-Agent models and what each is good at"), ("session", "Sub-Agent sessions of this chat"),
                 ("on", "give the main AI the sub tool"), ("off", "take the sub tool away from the main AI")]
@@ -11742,6 +11906,11 @@ def slash_args(cmd, before):
         return [("all", "every chat"), ("waiting", "chats with a permission box you have not answered"), ("running", "chats whose AI is working"), ("pin", "pinned chats")]
     elif cmd == "/continue" and n == 0:
         return [("all", "resume every chat that was cut off")]
+    elif cmd == "/cd" and n == 0:
+        try:
+            return [(x, "") for x in sorted(os.listdir(STATE.cwd), key=str.lower) if " " not in x and not x.startswith(".") and os.path.isdir(os.path.join(STATE.cwd, x))]
+        except OSError:
+            return []
     elif cmd == "/mode" and n == 0:
         return [(m, PERM_LABEL[m]) for m in PERMS]
     elif cmd == "/history" and n == 0:
@@ -11996,6 +12165,10 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
                     continue
                 buf = list(draft if hi == len(WIN_HIST) else WIN_HIST[hi])
                 cur = len(buf)
+            elif core_keys().get(key_name(k)) in ("effort", "think"):  # a shortcut of MshCode itself, also while the AI is idle
+                w(("\033[%dA" % up if up else "") + "\r\033[J")
+                up = 0
+                run_shortcut(key_name(k))
             elif key_name(k) in ext_py(fast=True)["keys"]:  # a shortcut of an extension
                 w(("\033[%dA" % up if up else "") + "\r\033[J")
                 up = 0
@@ -12108,6 +12281,10 @@ def main():
     d = native_path(chat.get("cwd"))
     if d and os.path.isdir(d) and chat["messages"]:
         STATE.cwd = d
+    elif not INCOGNITO and os.path.realpath(STATE.cwd) == os.path.realpath(os.path.expanduser("~")):  # started in the home folder: go back to the folder chosen with /cd
+        d = native_path(CFG.get("work_dir"))
+        if d and os.path.isdir(d):
+            STATE.cwd = d
     RESUME["ids"] = [] if INCOGNITO else unfinished_chats()
     notes = []  # lines shown under the banner: (ok | warn | err, text). The download question comes first, because clear_screen would wipe it
     if os.name == "nt" and not INCOGNITO and _mshbox() is None and not _MSHBOX_BAD and STATE.perm != "all":  # no mshbox yet: ask on every start until it is installed
@@ -12176,6 +12353,7 @@ def main():
                 continue
             cmd, _, arg = line.partition(" ")
             cmd = cmd.lower()
+            before = banner_sig()
             if cmd == "/exit":
                 save_chat(chat)
                 break
@@ -12247,10 +12425,14 @@ def main():
                 cmd_import(chat, arg)
             elif cmd == "/mode":
                 cmd_mode(arg)
+            elif cmd == "/cd":
+                cmd_cd(chat, arg)
             elif cmd == "/extension":
                 cmd_extension(arg)
             else:
                 say_fail("no such command. Type / to see them.")
+            if cmd != "/cd" and banner_sig() != before:  # the model or the Sub-Agents changed: the banner must say so
+                refresh_screen(chat)
         except KeyboardInterrupt:
             p("\nstopped", DIM)
             save_chat(chat)
@@ -15331,6 +15513,49 @@ def run_tests(argv):
             cmd_fastai("maybe")
             self.assertTrue(fastai_on())
 
+    class TestCdCommand(Base):
+        def test_cd_with_a_path_moves_the_working_folder(self):
+            sub = os.path.join(self.tmp, "proj")
+            os.mkdir(sub)
+            chat = new_chat()
+            with patched("save_chat"):
+                cmd_cd(chat, "proj")
+            self.assertEqual(STATE.cwd, sub)
+            self.assertEqual(chat["cwd"], sub)
+            self.assertEqual(CFG["work_dir"], sub)  # remembered for the next start
+
+        def test_cd_without_a_path_uses_the_chooser(self):
+            sub = os.path.join(self.tmp, "picked")
+            os.mkdir(sub)
+            chat = new_chat()
+            with patched("folder_dialog", return_value=sub), patched("save_chat"):
+                cmd_cd(chat, "")
+            self.assertEqual(STATE.cwd, sub)
+
+        def test_cancelled_chooser_keeps_the_folder(self):
+            chat = new_chat()
+            with patched("folder_dialog", return_value=""):
+                cmd_cd(chat, "")
+            self.assertEqual(STATE.cwd, self.tmp)
+
+        def test_no_window_falls_back_to_the_terminal_browser(self):
+            sub = os.path.join(self.tmp, "x")
+            os.mkdir(sub)
+            chat = new_chat()
+            with patched("folder_dialog", return_value=None), patched("folder_browse", return_value=sub) as fb, patched("save_chat"):
+                cmd_cd(chat, "")
+            self.assertTrue(fb.called)
+            self.assertEqual(STATE.cwd, sub)
+
+        def test_missing_folder_is_refused(self):
+            cmd_cd(new_chat(), "nope")
+            self.assertEqual(STATE.cwd, self.tmp)
+
+        def test_browser_walks_into_a_folder_and_uses_it(self):
+            os.mkdir(os.path.join(self.tmp, "a"))
+            with patched("choose", side_effect=[2, 0]):  # first row after "Use this folder" and ".. one level up" is a/, then Use this folder
+                self.assertEqual(folder_browse(self.tmp), os.path.join(self.tmp, "a"))
+
     class TestSubCommand(Base):
         def setUp(self):
             super().setUp()
@@ -15351,7 +15576,7 @@ def run_tests(argv):
             with patched("choose") as ch, patched("ask", return_value=""):
                 ch.return_value = None
                 sub_new()
-                self.assertEqual(len(ch.call_args[0][2].items), 1)
+                self.assertEqual(len(ch.call_args[0][2].items), 2)
 
         def test_descriptions_reach_the_main_ai(self):
             names = [t["function"]["name"] for t in stable_tools()]
@@ -16754,7 +16979,7 @@ for line in sys.stdin:
 
         def test_cmd_functions_exist(self):
             for fn in ("cmd_connect", "cmd_model", "cmd_compact", "cmd_copy", "cmd_redo", "cmd_diff", "cmd_doctor", "cmd_export", "cmd_import", "cmd_price", "cmd_session", "cmd_branch",
-                       "cmd_btw", "cmd_setting", "cmd_key", "cmd_mode", "cmd_skill", "cmd_market", "cmd_mcp_auth"):
+                       "cmd_btw", "cmd_setting", "cmd_key", "cmd_mode", "cmd_skill", "cmd_market", "cmd_mcp_auth", "cmd_cd"):
                 with self.subTest(cmd=fn):
                     self.assertTrue(callable(getattr(me, fn, None)), fn)
 
@@ -17289,7 +17514,7 @@ for line in sys.stdin:
             """
             with self.make(code), patched("choose", side_effect=[1, 0]) as ch:
                 self.assertEqual(ext_py_command(new_chat(), "/pick"), (True, "picked 1 True"))
-                self.assertEqual(ch.call_args_list[0][0][2].items, ["a", "b"])
+                self.assertEqual(ch.call_args_list[0][0][2].items, ["a", "b", "Back"])
                 self.assertEqual(ch.call_args_list[1][0][2].items, ["Allow", "Deny"])
 
         def test_cmd_extension_lists_and_shows_details(self):
@@ -18386,7 +18611,7 @@ for line in sys.stdin:
 
     # ---------------------------------------------------------------- run
     groups = [TestTextHelpers, TestMarkdown, TestEncoding, TestFileRead, TestFileWrite, TestFileEdit, TestAgents, TestGuard, TestReadonly, TestCmdAsk,
-              TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
+              TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestCdCommand, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
               TestDeleteHelpers, TestSkillParsing, TestSkillTool, TestWebHelpers, TestWebFetch, TestMcp, TestOAuthHelpers, TestPrice, TestModels,
               TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestDeepExtension, TestUpdate]
     loader, suite = unittest.TestLoader(), unittest.TestSuite()
