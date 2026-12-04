@@ -164,6 +164,24 @@ TICK, CROSS = ("✓", "✗") if UNI else ("+", "x")
 NL = "\u21b5" if UNI else "\\n"  # marks a line break inside a one-line field
 
 
+# ---- deep theme slots. Color slot K lives in the global C_K and follows its parent slot until an extension sets it (api.theme(colors={"K": ...})).
+# Symbol slot K lives in Y_K. A parent of "" = no color. See ui_theme_rebuild.
+THEME_EXTRA = {"USER": "ACC", "INPUT": "ACC", "HEAD1": "ACC", "HEAD2": "ACC", "HEAD3": "", "BULLET": "ACC", "NUMBER": "ACC", "QUOTE": "DIM", "FENCE": "DIM",
+               "CODEBLOCK": "CODE", "LINK": "", "STRONG": "", "EM": "", "RULE": "DIM", "TABLE_LINE": "DIM", "TABLE_HEAD": "", "THINK": "DIM",
+               "TOOL": "ACC", "TOOL_NAME": "", "RESULT": "DIM", "RESULT_ERR": "ERR", "DIFF_ADD": "OK", "DIFF_DEL": "ERR", "DIFF_MORE": "DIM",
+               "STATUS": "DIM", "LIVE": "DIM", "MENU_TITLE": "ACC", "MENU_SEL": "ACC", "MENU_ACT": "ACC", "MENU_OFF": "DIM", "MENU_HINT": "DIM",
+               "BTN_SEL": "ACC", "BTN": "DIM"}
+THEME_EXTRA_SYMBOLS = {"POINTER": "PROMPT", "CODE_BAR": BOX[2], "CODE_TOP": BOX[0] + BOX[3], "DIFF_ADD": "+", "DIFF_DEL": "-",
+                       "CHECK_ON": "[x]", "CHECK_OFF": "[ ]", "BTN_L": "[ ", "BTN_R": " ]"}
+UI_LAYOUT_BASE = {"result_lines": 10, "result_width": 200, "call_width": 160, "diff_lines": 4, "diff_width": 140, "rule_width": 60,
+                  "status": "below", "code_fill": False}
+UI_LAYOUT = dict(UI_LAYOUT_BASE)
+for _k, _par in THEME_EXTRA.items():
+    globals()["C_" + _k] = globals()[_par] if _par else ""
+for _k, _v in THEME_EXTRA_SYMBOLS.items():
+    globals()["Y_" + _k] = globals()[_v] if _v in ("PROMPT",) else _v
+
+
 def vis_width(s):
     s = re.sub(r"\033\[[0-9;]*m", "", s)
     return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
@@ -197,25 +215,35 @@ def _sym(s, sym):
     return lead + sym + " " + body
 
 
+def _say(level, s, sym, col):
+    r = ui_render("message", level, level, str(s))  # an extension may draw it
+    if r is not None:
+        return ui_emit(r)
+    p(_sym(str(s), sym), col)
+
+
 def say_ok(s):
-    p(_sym(str(s), TICK), OK)
+    _say("ok", s, TICK, OK)
 
 
 def say_fail(s):
-    p(_sym(str(s), CROSS), ERR)
+    _say("fail", s, CROSS, ERR)
 
 
 def say_warn(s):
-    p(_sym(str(s), WARN_SYM), WARN)
+    _say("warn", s, WARN_SYM, WARN)
 
 
 def rule():
-    p(HR * min(cols(), 60), DIM)
+    p(HR * min(cols(), UI_LAYOUT["rule_width"]), C_RULE)
 
 
 def short_path(d):
     h = os.path.expanduser("~")
     return "~" + d[len(h):] if d == h or d.startswith(h + os.sep) else d
+
+
+_CRASH_BUSY = []  # non-empty while the `error` hook of the extensions runs (a bug inside it must not call it again)
 
 
 def crash(where, show=True):
@@ -227,6 +255,12 @@ def crash(where, show=True):
             f.write("%s BUG in %s\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), where, "".join(traceback.format_exception(et, ev, tb))))
     except OSError:
         pass  # the logger itself must never raise
+    if "PYEXT" in globals() and not _CRASH_BUSY and not str(where).startswith("extension "):
+        _CRASH_BUSY.append(1)
+        try:
+            ext_py_emit_fast("error", str(where), str(ev), "".join(traceback.format_exception(et, ev, tb)))
+        finally:
+            _CRASH_BUSY.clear()
     if show:
         say_fail("unexpected error in %s: %s (a bug; traceback in %s)" % (where, ev, short_path(LOG_PATH)))
 
@@ -241,7 +275,7 @@ def field(label, cur=""):
     Never touches the chat history. Without a real keyboard: the old  label [value]:  line."""
     pre = "" if cur in (None, "") else str(cur)
     if tty_ok():
-        return edit_line(label + "  ", pre, ACC, tag=False, record=False)
+        return edit_line(label + "  ", pre, C_INPUT, tag=False, record=False)
     return inp("%s [%s]: " % (label, pre) if pre else "%s: " % label)
 
 
@@ -1309,11 +1343,11 @@ def md_inline(s):
     s = re.sub(r"(`+)(.+?)\1", lambda m: k(CODE + m.group(2).strip() + N_FG), s)
     s = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|~>$])", lambda m: k(m.group(1)), s)
     s = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)[^)]*\)", lambda m: k(DIM + "[image %s] %s" % (m.group(1), m.group(2)) + N_FG), s)
-    s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", lambda m: UND + m.group(1) + N_UND + k(DIM + " (%s)" % m.group(2) + N_FG), s)
-    s = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", lambda m: BOLD + m.group(1) + N_BOLD, s)
-    s = re.sub(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)", lambda m: BOLD + m.group(1) + N_BOLD, s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", lambda m: C_LINK + UND + m.group(1) + N_UND + (N_FG if C_LINK else "") + k(DIM + " (%s)" % m.group(2) + N_FG), s)
+    s = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", lambda m: BOLD + C_STRONG + m.group(1) + N_BOLD + (N_FG if C_STRONG else ""), s)
+    s = re.sub(r"(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)", lambda m: BOLD + C_STRONG + m.group(1) + N_BOLD + (N_FG if C_STRONG else ""), s)
     s = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", lambda m: STK + m.group(1) + N_STK, s)
-    s = re.sub(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", lambda m: ITAL + m.group(1) + N_ITAL, s)
+    s = re.sub(r"(?<![\w*])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*])", lambda m: ITAL + C_EM + m.group(1) + N_ITAL + (N_FG if C_EM else ""), s)
     s = re.sub(r"(?<![\w_])_(?=[^\s_])(.+?)(?<=[^\s_])_(?![\w_])", lambda m: ITAL + m.group(1) + N_ITAL, s)
     return re.sub("\ue000(\\d+)\ue001", lambda m: keep[int(m.group(1))], s)
 
@@ -1345,7 +1379,8 @@ class MdStream:
             if line.strip().startswith(self.fence):
                 self.fence = None
             else:
-                w("  " + DIM + BOX[2] + R + " " + CODE + line + R + "\n")
+                body = ansi_pad(line, max(1, cols() - 6)) if UI_LAYOUT["code_fill"] else line
+                w("  " + C_FENCE + Y_CODE_BAR + R + " " + C_CODEBLOCK + body + R + "\n")
             return
         if line.lstrip().startswith("|"):
             self.table.append(line)
@@ -1355,21 +1390,21 @@ class MdStream:
         if m:
             self.fence = m.group(1)
             if m.group(2):
-                w("  " + DIM + BOX[0] + BOX[3] + " " + m.group(2) + R + "\n")
+                w("  " + C_FENCE + Y_CODE_TOP + " " + m.group(2) + R + "\n")
             return
         m = re.match(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$", line)
         if m:
-            w((ACC if len(m.group(1)) <= 2 else "") + BOLD + md_inline(m.group(2)) + R + "\n")
+            w((C_HEAD1 if len(m.group(1)) == 1 else C_HEAD2 if len(m.group(1)) == 2 else C_HEAD3) + BOLD + md_inline(m.group(2)) + R + "\n")
         elif re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", line):
-            w(DIM + HR * min(cols(), 60) + R + "\n")
+            w(C_RULE + HR * min(cols(), UI_LAYOUT["rule_width"]) + R + "\n")
         elif re.match(r"^(\s*)[-*+]\s+", line):
             m = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
-            w(m.group(1) + ACC + BUL + R + " " + md_inline(m.group(2)) + "\n")
+            w(m.group(1) + C_BULLET + BUL + R + " " + md_inline(m.group(2)) + "\n")
         elif re.match(r"^(\s*)\d+[.)]\s+", line):
             m = re.match(r"^(\s*)(\d+[.)])\s+(.*)$", line)
-            w(m.group(1) + ACC + m.group(2) + R + " " + md_inline(m.group(3)) + "\n")
+            w(m.group(1) + C_NUMBER + m.group(2) + R + " " + md_inline(m.group(3)) + "\n")
         elif re.match(r"^\s*>", line):
-            w(DIM + QUO + " " + R + md_inline(re.sub(r"^\s*>\s?", "", line)) + "\n")
+            w(C_QUOTE + QUO + " " + R + md_inline(re.sub(r"^\s*>\s?", "", line)) + "\n")
         else:
             w(md_inline(line) + "\n")
 
@@ -1391,9 +1426,9 @@ class MdStream:
         head, n = split(rows[0]), len(split(rows[0]))
         grid = [[md_inline(c) for c in head]] + [[md_inline(c) for c in (split(r) + [""] * n)[:n]] for r in rows[2:]]
         wid = [max(vis_width(g[j]) for g in grid) for j in range(n)]
-        line = lambda g, st="": (" " + DIM + BAR + R + " ").join(st + g[j] + " " * (wid[j] - vis_width(g[j])) + (R if st else "") for j in range(n))
+        line = lambda g, st="": (" " + C_TABLE_LINE + BAR + R + " ").join(st + g[j] + " " * (wid[j] - vis_width(g[j])) + (R if st else "") for j in range(n))
         if sum(wid) + 3 * (n - 1) <= cols():
-            w(line(grid[0], BOLD) + "\n" + DIM + (HR + "┼" + HR if UNI else "-+-").join(HR * x for x in wid) + R + "\n")
+            w(line(grid[0], BOLD + C_TABLE_HEAD) + "\n" + C_TABLE_LINE + (HR + "┼" + HR if UNI else "-+-").join(HR * x for x in wid) + R + "\n")
             for g in grid[1:]:
                 w(line(g) + "\n")
         else:  # table too wide: each row becomes a "column: value" block
@@ -1413,7 +1448,11 @@ class Printer:
     def _think_flush(self, final=False):
         while "\n" in self.tb or (final and self.tb):
             line, _, self.tb = self.tb.partition("\n")
-            w(DIM + ITAL + line + R + "\n")
+            r = ui_render("think", None, line)  # an extension may draw it
+            if r is not None:
+                ui_emit(r)
+            else:
+                w(C_THINK + ITAL + line + R + "\n")
 
     def think(self, t):
         t = ext_stream_filter("think", t)  # extensions (stream_delta) may change or hide what is shown
@@ -1422,7 +1461,7 @@ class Printer:
         if not show_think():
             if not self.hid:
                 self.hid = True
-                w(DIM + ITAL + ("… thinking" if INCOGNITO else "… thinking (hidden)") + R + "\n")
+                w(C_THINK + ITAL + ("… thinking" if INCOGNITO else "… thinking (hidden)") + R + "\n")
             return
         self.hid = False
         self.thinking = True
@@ -3072,7 +3111,10 @@ def run_cmd(cmd, background=0, approved=False, timeout=None):
     try:
         if bg > 0:
             return bg_start(cmd, bg)
+        old_cwd = STATE.cwd
         out, STATE.cwd = shell(cmd, STATE.cwd, STATE.stop, allow_bg=True, timeout=timeout)
+        if STATE.cwd != old_cwd:
+            ext_py_emit_fast("cwd_change", old_cwd, STATE.cwd)
         return out
     finally:
         _BOX.off = False
@@ -3390,6 +3432,14 @@ def tool_edit(a):
     return "edited %s (%d places)" % (q, n if a.get("replace_all") else 1) + ("\n" + snip if snip else "")
 
 
+def ext_file_event(a, act, result, who, cwd):
+    """The file_change hook: a write or edit that did not fail."""
+    if is_err(result):
+        return
+    q = os.path.expanduser(str(a.get("path", "")))
+    ext_py_emit_fast("file_change", {"path": os.path.normpath(q if os.path.isabs(q) else os.path.join(cwd, q)), "action": act, "who": who, "result": str(result)[:300]})
+
+
 def tool_file(a):
     act = str(a.get("action") or "").lower()
     if act == "read":
@@ -3400,6 +3450,8 @@ def tool_file(a):
         r = tool_edit(a)
     else:
         return "action must be read, write or edit"
+    if act in ("write", "edit"):
+        ext_file_event(a, act, r, "main", STATE.cwd)
     return r + nested_agents_note(a.get("path", ""))
 
 
@@ -5360,7 +5412,10 @@ def idle_footer_show():
     """Idle input line: print the status line first, then go back up so the prompt is drawn above it."""
     if not (COLOR and sys.stdout.isatty() and sys.stdin.isatty()):
         return False
-    w("\n" + DIM + ansi_clip(info_line(), max(1, cols() - 1)) + R + "\033[A\r")
+    s = status_line()
+    if s is None:
+        return False
+    w("\n" + s + "\033[A\r")
     return True
 
 
@@ -6065,8 +6120,10 @@ def note_waiting(c):
 
 
 def new_chat():
-    return {"id": datetime.now().strftime("%Y%m%d-%H%M%S"), "title": "(new)", "created": time.time(),
-            "updated": time.time(), "cwd": STATE.cwd, "messages": [], "checkpoints": []}
+    c = {"id": datetime.now().strftime("%Y%m%d-%H%M%S"), "title": "(new)", "created": time.time(),
+         "updated": time.time(), "cwd": STATE.cwd, "messages": [], "checkpoints": []}
+    ext_py_emit_fast("chat_new", c)
+    return c
 
 
 SAVE_LOCK = threading.RLock()
@@ -6094,6 +6151,7 @@ def save_chat(c):
         c["updated"], c["cwd"] = time.time(), STATE.cwd
         project_touch(c)
         write_json_atomic(os.path.join(CHAT_DIR, c["id"] + ".json"), c)
+    ext_py_emit_fast("chat_save", c)
     if CFG.get("current_chat") != c["id"]:  # do not rewrite config.json every step (it bumped its mtime and broke file edit)
         CFG["current_chat"] = c["id"]
         save_cfg()
@@ -6394,9 +6452,14 @@ class Live:
 
     def _head(self):
         if self.q:
-            return ACC + self.q["prompt"] + R
+            return C_INPUT + self.q["prompt"] + R
         tag = (" btw" if self.btw else "") + (" +%d" % len(self.s.queue) if self.s.queue else "") + (" · " + PERM_LABEL[STATE.perm] if STATE.perm != "default" else "")
-        return DIM + "%s %s%s " % (SPIN[self.tick % len(SPIN)], human(time.time() - self.t0), tag) + BAR + R + " " + ACC + ui_prompt() + R + " "
+        spin, el = SPIN[self.tick % len(SPIN)], human(time.time() - self.t0)
+        r = ui_render("input_head", None, {"spinner": spin, "elapsed": el, "tag": tag, "prompt": ui_prompt(), "btw": bool(self.btw),
+                                           "queued": len(self.s.queue), "perm": STATE.perm})  # an extension may draw the whole head
+        if r is not None:
+            return ui_clean(r if isinstance(r, str) else (str(r[0]) if r else "")) + R
+        return C_LIVE + "%s %s%s " % (spin, el, tag) + BAR + R + " " + C_INPUT + ui_prompt() + R + " "
 
     def _wipe(self):
         return "\r" + ("\033[%dA" % (self.nrows - 1) if self.nrows > 1 else "") + "\033[J"
@@ -6425,8 +6488,10 @@ class Live:
         if not self.q:  # the dim status line under the input line (and the extensions' rows under it), then the cursor goes back up to the end of the text
             col = vis_width(head) + vis_width(txt)
             below = ui_widget_rows("below")
-            out += "\n\r" + DIM + ansi_clip(info_line(), max(1, cols() - 1)) + R + "".join("\n\r" + ln for ln in below)
-            out += "\033[%dA\r" % (1 + len(below)) + ("\033[%dC" % col if col else "")
+            st = status_line()
+            below = ([st] if st is not None else []) + below
+            out += "".join("\n\r" + ln for ln in below)
+            out += ("\033[%dA" % len(below) if below else "") + "\r" + ("\033[%dC" % col if col else "")
         sys.stdout.write(out)
         sys.stdout.flush()
         self.shown, self.nrows = True, 1 + len(above)
@@ -6515,6 +6580,7 @@ class Live:
         self.s.stop.set()
         if self.s.resp is not None:
             close_resp(self.s.resp)
+        ext_py_emit_fast("user_stop", self.s.chat)
 
     def ask(self, block, prompt, stop=None, label=None):
         """Background thread asks the user for one line; returns the string, or None if Esc/stopped. label: the chat counts as waiting (/session waiting) meanwhile."""
@@ -6933,9 +6999,9 @@ class Menu:
     def rows(self):
         """The lines to draw (the count never changes while the menu is open)."""
         wd = max(10, cols() - 1)
-        out = [ACC + BOLD + clip(t, wd - 2) + R for t in self.title.split("\n")] if self.title else []  # a title may have several lines (/project: project, then session)
+        out = [C_MENU_TITLE + BOLD + clip(t, wd - 2) + R for t in self.title.split("\n")] if self.title else []  # a title may have several lines (/project: project, then session)
         if self.search:
-            out.append("  " + ACC + "/" + R + " " + clip(self.query, wd - 8) + "\033[7m \033[27m")
+            out.append("  " + C_MENU_TITLE + "/" + R + " " + clip(self.query, wd - 8) + "\033[7m \033[27m")
             n, h = len(self.view), min(self.height, len(self.items))
             if self.sel < self.top:
                 self.top = self.sel
@@ -6944,15 +7010,15 @@ class Menu:
             self.top = max(0, min(self.top, max(0, n - h)))
             for i in range(self.top, self.top + h):
                 if i < n:
-                    text = clip(("%s " % PROMPT if i == self.sel else "  ") + self.items[self.view[i]], wd - 2)
-                    out.append("  " + ((ACC + BOLD + text + R) if i == self.sel else text))
+                    text = clip(("%s " % Y_POINTER if i == self.sel else "  ") + self.items[self.view[i]], wd - 2)
+                    out.append("  " + ((C_MENU_SEL + BOLD + text + R) if i == self.sel else text))
                 else:
-                    out.append("  " + (DIM + "(no match)" + R if n == 0 and i == 0 else ""))
+                    out.append("  " + (C_MENU_OFF + "(no match)" + R if n == 0 and i == 0 else ""))
             more = " · %d/%d" % (self.sel + 1, n) if n > h else ""
-            out.append(DIM + "  " + clip(self.hint_text() + more, wd - 2) + R)
+            out.append(C_MENU_HINT + "  " + clip(self.hint_text() + more, wd - 2) + R)
             return out
         if self.horizontal:
-            cells = [(ACC + BOLD + "[ " + t + " ]" + R) if i == self.sel else (DIM + "  " + t + "  " + R) for i, t in enumerate(self.items)]
+            cells = [(C_BTN_SEL + BOLD + Y_BTN_L + t + Y_BTN_R + R) if i == self.sel else (C_BTN + "  " + t + "  " + R) for i, t in enumerate(self.items)]
             out.append("  " + " ".join(cells))
         else:
             n = len(self.items)
@@ -6964,12 +7030,12 @@ class Menu:
             self.top = max(0, min(self.top, n - h))
             for i in range(self.top, self.top + h):
                 act = self.checks is not None and self.checks[i] is None
-                box = "" if self.checks is None or act else ("[x] " if self.checks[i] else "[ ] ")
+                box = "" if self.checks is None or act else ((Y_CHECK_ON if self.checks[i] else Y_CHECK_OFF) + " ")
                 body = self.edit_body(wd - 6) if self.editing and i == self.sel else self.items[i]
-                text = clip(("%s " % PROMPT if i == self.sel else "  ") + box + body, wd - 2)
-                out.append("  " + (DIM + text + R if i in self.disabled else (ACC + BOLD + text + R) if i == self.sel else (ACC + text + R) if act else text))
+                text = clip(("%s " % Y_POINTER if i == self.sel else "  ") + box + body, wd - 2)
+                out.append("  " + (C_MENU_OFF + text + R if i in self.disabled else (C_MENU_SEL + BOLD + text + R) if i == self.sel else (C_MENU_ACT + text + R) if act else text))
         more = " · %d/%d" % (self.sel + 1, len(self.items)) if not self.horizontal and len(self.items) > self.height else ""
-        out.append(DIM + "  " + clip((("type a secret · - clears it · " if self.kind == "secret" else "type a value · ") + "Enter saves · Esc cancels" if self.editing else self.hint_text()) + more, wd - 2) + R)
+        out.append(C_MENU_HINT + "  " + clip((("type a secret · - clears it · " if self.kind == "secret" else "type a value · ") + "Enter saves · Esc cancels" if self.editing else self.hint_text()) + more, wd - 2) + R)
         return out
 
     def typed(self):
@@ -7068,7 +7134,15 @@ def confirm(title, lines, stop=None, yes="Allow", no="Deny"):
     """Allow / Deny box: Left/Right move, Enter confirms, Esc = no. Starts on the safe choice (no)."""
     if STATE.perm == "all":
         return True
-    return choose(title, lines, Menu([yes, no], sel=1, horizontal=True), stop) == 0
+    lines = list(lines)
+    why = ext_py_veto("permission", title, lines)
+    if why:
+        p("%s denied by %s" % (DOT, why), DIM)
+        ext_py_emit_fast("permission_result", title, lines, False)
+        return False
+    ok = choose(title, lines, Menu([yes, no], sel=1, horizontal=True), stop) == 0
+    ext_py_emit_fast("permission_result", title, lines, ok)
+    return ok
 
 
 def delete_protected(q, cwd=None):
@@ -7272,6 +7346,7 @@ class BgJob:
             if self.status == "running":
                 self.status = end
             self.t1, status = time.time(), self.status
+        ext_py_emit_fast("bg_end", {"id": self.id, "cmd": self.cmd, "status": status, "rc": self.rc, "seconds": self.elapsed()})
         if status != "stopped":
             notify_done(self, self.summary())
 
@@ -7357,6 +7432,7 @@ def bg_start(cmd, timeout):
         BG_JOBS[job.id] = job
         for k in [k for k, j in BG_JOBS.items() if j.status != "running"][:-30]:
             del BG_JOBS[k]
+    ext_py_emit_fast("bg_start", {"id": job.id, "cmd": cmd, "cwd": job.cwd, "timeout": timeout})
     return ("started in background %s (timeout %s). No need to wait: when it finishes or times out the result is sent back with the next reply. "
             "To read early or stop it use the bg tool." % (job.id, human(timeout)))
 
@@ -7508,7 +7584,9 @@ def sub_exec_core(name, a, job):
         if name == "read":
             return tool_read(a, job.cwd)
         if name == "write":
-            return tool_write(a, job.cwd, overwrite=False)
+            r = tool_write(a, job.cwd, overwrite=False)
+            ext_file_event(a, "write", r, "sub", job.cwd)
+            return r
         if name == "history":
             return tool_history(a)
         if name == "search":
@@ -8160,6 +8238,7 @@ def fastai_name_chat(chat, text):
             name = clean_title(THINK_RE.sub("", strip_tool(reply)))
             if name and chat.get("title") == fallback:
                 chat["title"] = name
+                ext_py_emit_fast("chat_rename", chat, name)
         except (ApiError, Stopped):
             dbg()
         except Exception:  # boundary: the end of a background thread; the chat keeps its old name
@@ -8257,29 +8336,34 @@ def show_tool_call(name, a, err=None):
     else:
         shown = json.dumps(a, ensure_ascii=False)
     ls = shown.splitlines() or [""]
-    p(ACC + DOT + R + " " + BOLD + name + R + "  " + ls[0][:160] + (DIM + " ..." + R if len(ls) > 1 or len(ls[0]) > 160 else ""))
+    cw = UI_LAYOUT["call_width"]
+    p(C_TOOL + DOT + R + " " + C_TOOL_NAME + BOLD + name + R + "  " + ls[0][:cw] + (DIM + " ..." + R if len(ls) > 1 or len(ls[0]) > cw else ""))
 
 
 def show_result(res, limit=10, err=None):
     err = is_err(res) if err is None else err
     ls = res.splitlines() or [""]
     for i, ln in enumerate(ls[:limit]):
-        p(("  " + RES + " " if i == 0 else "    ") + ln[:200], ERR if err else DIM)
+        p(("  " + RES + " " if i == 0 else "    ") + ln[:UI_LAYOUT["result_width"]], C_RESULT_ERR if err else C_RESULT)
     if len(ls) > limit:
         p("    … +%d lines" % (len(ls) - limit), DIM)
 
 
 def show_diff(a):
     """After a successful file edit or write: show the change (-/+). Nothing is shown on failure."""
+    r = ui_render("diff", None, a)  # an extension may draw it
+    if r is not None:
+        return ui_emit(r)
+    nl, nw = UI_LAYOUT["diff_lines"], UI_LAYOUT["diff_width"]
     if str(a.get("action") or "").lower() == "edit":
-        for ch, col, key in (("-", ERR, "old"), ("+", OK, "new")):
+        for ch, col, key in ((Y_DIFF_DEL, C_DIFF_DEL, "old"), (Y_DIFF_ADD, C_DIFF_ADD, "new")):
             ls = str(a.get(key, "")).splitlines()
-            for ln in ls[:4]:
-                p("    %s %s" % (ch, ln[:140]), col)
-            if len(ls) > 4:
-                p("    %s … +%d lines" % (ch, len(ls) - 4), DIM)
+            for ln in ls[:nl]:
+                p("    %s %s" % (ch, ln[:nw]), col)
+            if len(ls) > nl:
+                p("    %s … +%d lines" % (ch, len(ls) - nl), C_DIFF_MORE)
     else:
-        p("    + %d lines" % len(split_lines(str(a.get("content", "")))), OK)
+        p("    %s %d lines" % (Y_DIFF_ADD, len(split_lines(str(a.get("content", ""))))), C_DIFF_ADD)
 
 
 # ------------------------------------------------------------------ real context + auto compaction
@@ -8345,6 +8429,13 @@ def record_ctx(chat, u):
     """Store the real token count of the call that just finished (usage.prompt_tokens)."""
     chat["ctx"] = {"prompt": u["prompt"], "completion": u.get("completion", 0), "cached": u.get("cached"), "key": model_key()}
     win = context_window()
+    if win:
+        pct = int(100 * u["prompt"] / win)
+        lvl = max([x for x in (70, 85, 95) if pct >= x] or [0])
+        seen = UIX.setdefault("ctx_level", {})
+        if lvl > seen.get(chat.get("id"), 0):
+            ext_py_emit_fast("context_high", chat, {"percent": pct, "tokens": u["prompt"], "window": win, "level": lvl})
+        seen[chat.get("id")] = lvl
     if chat.pop("_ac_pending", None) and win and u["prompt"] >= AUTO_COMPACT_AT * win:
         chat["_ac_block"] = True
         p("context still above 90% after compaction, not compacting again until it drops", DIM)
@@ -9860,6 +9951,7 @@ def chat_delete(c, chat):
         pass
     cmdok_drop(c["id"])
     subs_drop(c["id"])
+    ext_py_emit_fast("chat_delete", c)
     if c.get("project"):
         project_forget(c["id"], c["project"])
     if c["id"] == chat["id"]:
@@ -10055,9 +10147,11 @@ def chat_set_title(c, chat, name):
     if c["id"] == chat["id"]:
         chat["title"] = name
         save_chat(chat)
+        ext_py_emit_fast("chat_rename", chat, name)
         return
     c["title"] = name
     write_json_atomic(os.path.join(CHAT_DIR, c["id"] + ".json"), c)
+    ext_py_emit_fast("chat_rename", c, name)
 
 
 def cmd_session(chat, arg=""):
@@ -10932,7 +11026,8 @@ def cmd_cd(chat, arg=""):
     if os.path.normcase(os.path.abspath(d)) == os.path.normcase(os.path.abspath(STATE.cwd)):
         p("already working in %s" % short_path(d), DIM)
     else:
-        STATE.cwd = d
+        old_cwd, STATE.cwd = STATE.cwd, d
+        ext_py_emit_fast("cwd_change", old_cwd, d)
         STATE.read_files.clear()
         SKILL_CACHE["data"] = None
         chat["cwd"] = d
@@ -10988,7 +11083,11 @@ def show_chat(chat, limit=20):
             t = utext(m)
             if t:
                 ls = t.splitlines()
-                p(ACC + PROMPT + R + " " + ls[0])
+                r = ui_render("user_message", None, t)
+                if r is not None:
+                    ui_emit(r)
+                    continue
+                p(C_USER + PROMPT + R + " " + ls[0])
                 for ln in ls[1:8]:
                     p("  " + ln)
                 if len(ls) > 8:
@@ -11133,7 +11232,7 @@ def turn_chain(chat, text, images=None, pre="", api_text=None):
     ext_after_turn(chat, text, cp0)  # extension rules on the AI's answer
     while STATE.queue:
         t, im = STATE.queue.pop(0)
-        p(PROMPT + " " + t, ACC)
+        w(ui_user_echo(t))
         turn_chain(chat, t, im, api_text=ext_input(t))
 
 
@@ -11144,7 +11243,7 @@ def sess_start(s, text, images=None, pre="", api_text=None):
     lv = Live(chat, s)
     lv.base = len(chat["messages"])
     if text is not None:
-        lv.note(ACC + PROMPT + " " + text + R + "\n")
+        lv.note(ui_user_echo(text))
     s.live = lv
     s.stop.clear()
 
@@ -11677,10 +11776,21 @@ def cmd_extension(arg=""):
 #   after_tool(name, args, result, who) -> a text replaces the result
 #   before_cmd(cmd, cwd)                -> a text (or False) refuses the command; api.ASK = always ask first. Every command of the AI, the
 #                                          Sub-Agents and the extensions goes through it. It can only make MshCode stricter, never looser
+#   file_change(info)                   info = {path, action: write|edit, who, result}: a file was written or edited
+#   tool_error(name, args, result, who) a tool returned an error
+#   permission(title, lines)            -> False / a text denies the Allow/Deny box without asking (never allows; not used in ALL PERMISSION mode)
+#   permission_result(title, lines, allowed)
+#   slash_command(cmd, arg, chat)       -> a text / False blocks a built-in slash command
+#   chat_new(chat) chat_save(chat) chat_rename(chat, name) chat_delete(chat)    (chat_save runs often: keep it light)
+#   cwd_change(old, new)  user_stop(chat)  bg_start(info)  bg_end(info)
+#   context_high(chat, info)            info = {percent, tokens, window, level: 70|85|95}
+#   error(where, message, traceback)    a bug inside MshCode itself   terminal_resize(columns, rows)
 # A bug in an extension is written to debug.log and shown once; it never stops MshCode. Edit ext.py and the next call picks the change up.
 EXT_PY_EVENTS = ("input", "after_turn", "before_compact", "after_compact", "before_tool", "after_tool", "before_cmd",
                  "startup", "shutdown", "chat_switch", "turn_start", "turn_end", "before_step", "before_request", "model_start", "stream_delta",
-                 "model_end", "after_model", "api_error", "mode_change", "model_change", "sub_start", "sub_end")
+                 "model_end", "after_model", "api_error", "mode_change", "model_change", "sub_start", "sub_end",
+                 "file_change", "tool_error", "permission", "permission_result", "slash_command", "chat_new", "chat_save", "chat_rename",
+                 "chat_delete", "cwd_change", "user_stop", "bg_start", "bg_end", "context_high", "error", "terminal_resize")
 EXT_PY_RESERVED = ("cmd", "file", "history", "search", "skill", "memory", "mcp", "request", "bg", "sub", "read", "write")  # tool names of MshCode itself
 EXT_ASK = object()  # what a before_cmd hook returns to make MshCode ask the user first
 PYEXT = {"sig": None, "exts": [], "cmds": {}, "tools": {}, "hooks": {}, "notes": [], "seen": set(), "checked": 0.0, "status": {}, "widgets": {}, "keys": {},
@@ -11928,6 +12038,21 @@ def ext_py_emit(event, *args):
         ext_py_run(name, event + " hook", fn, *args)
 
 
+def ext_py_emit_fast(event, *args):
+    """Like ext_py_emit, for events that fire often: trusts the folder scan of the last 0.4 s."""
+    for name, fn in list(ext_py(fast=True)["hooks"].get(event, [])):
+        ext_py_run(name, event + " hook", fn, *args)
+
+
+def ext_py_veto(event, *args):
+    """Hooks that may only say no (permission, slash_command): -> the reason of the first one that refused, '' when nobody did."""
+    for name, fn in list(ext_py(fast=True)["hooks"].get(event, [])):
+        ok, r = ext_py_run(name, event + " hook", fn, *args)
+        if ok and (r is False or (isinstance(r, str) and r.strip())):
+            return "extension %s: %s" % (name, r.strip() if isinstance(r, str) else "not allowed")
+    return ""
+
+
 def ext_py_summary(name):
     """What a Python extension provides, for /extension: 'python: 1 command, 2 tools, 1 hook' (or its error)."""
     info = next((x for x in ext_py()["exts"] if x["name"] == name), None)
@@ -11991,6 +12116,8 @@ def ext_py_after_tool(name, a, res, who):
         ok, r = ext_py_run(ext, "after_tool hook", fn, name, a, res, who)
         if ok and isinstance(r, str):
             res = r
+    if is_err(res):
+        ext_py_emit_fast("tool_error", name, a, res, who)
     return res
 
 
@@ -12315,7 +12442,7 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
         if its:
             below = slash_rows(its, sel, off)
         elif info and COLOR and not done:
-            below = [DIM + ansi_clip(info_line(), max(1, cols() - 1)) + R] + ui_widget_rows("below")
+            below = [x for x in [status_line()] if x is not None] + ui_widget_rows("below")
         else:
             below = []
         rows = ab + rows
@@ -12461,7 +12588,7 @@ def read_input():
         if line is not None:
             return line
     if tty_ok():
-        line = edit_line(ui_prompt() + " ", pre, info=True, menu=True)
+        line = edit_line(ui_prompt() + " ", pre, C_INPUT, info=True, menu=True)
         screen_note("%s %s\n" % (ui_prompt(), line))
         while line.endswith("\\"):
             line = line[:-1] + "\n" + edit_line("  ", "", DIM, tag=False)
@@ -12614,6 +12741,10 @@ def main():
                 continue
             cmd, _, arg = line.partition(" ")
             cmd = cmd.lower()
+            why = ext_py_veto("slash_command", cmd, arg.strip(), chat)
+            if why:
+                say_fail("%s blocked %s" % (why, cmd))
+                continue
             before = banner_sig()
             if cmd == "/exit":
                 save_chat(chat)
@@ -12732,6 +12863,20 @@ Errors are shown once and logged; they never stop MshCode. Everything below is o
 | `model_change` | (name) | |
 | `turn_end` | (chat, info) | |
 | `after_turn` | (chat, text, cp0) | |
+| `file_change` | (info) `{path, action: write/edit, who, result}` | |
+| `tool_error` | (name, args, result, who) | |
+| `permission` | (title, lines) before an Allow/Deny box | `False` / a str = deny without asking (never allows; not in ALL PERMISSION mode) |
+| `permission_result` | (title, lines, allowed) | |
+| `slash_command` | (cmd, arg, chat) before a built-in `/command` | `False` / a str = block it |
+| `chat_new` / `chat_delete` | (chat) | |
+| `chat_save` | (chat) every save: keep it light | |
+| `chat_rename` | (chat, name) | |
+| `cwd_change` | (old, new) `/cd` or a `cd` of the AI | |
+| `user_stop` | (chat) you pressed Esc to stop the AI | |
+| `bg_start` / `bg_end` | (info) `{id, cmd, ...}` / `{id, cmd, status, rc, seconds}` | |
+| `context_high` | (chat, info) `{percent, tokens, window, level: 70/85/95}` once per level | |
+| `error` | (where, message, traceback) a bug inside MshCode itself | |
+| `terminal_resize` | (columns, rows) | |
 
 `req` (before_request) has: `chat step mode messages system tools model model_name who sub_id`. Change copies, or return new values.
 `info` has: `steps tools model_calls retries seconds stopped who sub_id`.
@@ -12752,8 +12897,18 @@ A `before_step` stop ends a Sub-Agent with that text as its error, so the main A
 - `api.widget(key, lines_or_fn(width), place="above"|"below")` up to 12 rows around the input line.
 - `api.prompt(text_or_fn)`, `api.title(text_or_fn)` (window title).
 - `api.every(seconds, fn)` timer: update status/widgets from it.
-- `api.theme(colors={"ACC": "#ff8800", "OK": "green"}, symbols={"PROMPT": "λ", "DOT": "*"})`. Colors: ACC OK ERR CODE WARN DIM. Symbols: PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN.
-- `api.renderer(kind, fn, name=None)`: `tool_call fn(name, args, err)`, `tool_result fn(name, args, result, is_error, edited)`, `md_line fn(line, md)`, `banner fn(chat)`, `turn_end fn(info)`. Return lines (str or list; `[]` = nothing) or `None` for the normal look.
+- `api.theme(colors={"ACC": "#ff8800", "OK": "green"}, symbols={"PROMPT": "λ", "DOT": "*"}, preset="nord")`.
+  Base colors: ACC OK ERR CODE WARN DIM. Deep color slots (each follows its parent until you set it; `None` = no color):
+  USER INPUT HEAD1 HEAD2 HEAD3 BULLET NUMBER QUOTE FENCE CODEBLOCK LINK STRONG EM RULE TABLE_LINE TABLE_HEAD THINK TOOL TOOL_NAME RESULT RESULT_ERR
+  DIFF_ADD DIFF_DEL DIFF_MORE STATUS LIVE MENU_TITLE MENU_SEL MENU_ACT MENU_OFF MENU_HINT BTN_SEL BTN.
+  Symbols: PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN POINTER CODE_BAR CODE_TOP DIFF_ADD DIFF_DEL CHECK_ON CHECK_OFF BTN_L BTN_R.
+  Presets: nord dracula gruvbox solarized light mono ascii (what you pass in `colors` / `symbols` goes on top).
+- `api.layout(result_lines=10, result_width=200, call_width=160, diff_lines=4, diff_width=140, rule_width=60, status="below"|"off", code_fill=False)`.
+- `api.slots()` lists everything that can be changed (colors, symbols, layout, renderers, presets, events).
+- `api.renderer(kind, fn, name=None)`: `tool_call fn(name, args, err)`, `tool_result fn(name, args, result, is_error, edited)`, `md_line fn(line, md)`, `banner fn(chat)`, `turn_end fn(info)`,
+  `user_message fn(text)`, `message fn(level, text)` (level ok/fail/warn; `name="fail"` = only that level), `think fn(line)`, `diff fn(args)` (after a file edit/write),
+  `status_line fn(text, width)` (one line), `input_head fn(info)` (the part before the text while the AI works: `{spinner, elapsed, tag, prompt, btw, queued, perm}`).
+  Return lines (str or list; `[]` = nothing) or `None` for the normal look.
 - `api.shortcut("ctrl+g", "what it does", fn(chat))` a key; a returned str is sent as a message.
 - `api.editor(fn(prefill))` replace the input box. Return the line, or `api.EOF`.
 
@@ -12837,7 +12992,7 @@ def ext_new_cmd(name):
 #                model_start, stream_delta (change or hide what streams on screen), model_end, after_model (rewrite the reply and its tool calls),
 #                api_error (retry), mode_change, model_change, chat_switch, startup, shutdown
 #   steering     api.steer(text) (before the next model call), api.send(text), api.stop(), api.cut_stream(), api.use_model(name)
-#   UI           api.status, api.widget (rows above / below the input line), api.prompt, api.title, api.theme (colors and symbols),
+#   UI           api.status, api.widget (rows above / below the input line), api.prompt, api.title, api.theme (colors, symbols, presets), api.layout,
 #                api.renderer (how tool calls, results, markdown lines, the banner and the end-of-turn line look), api.shortcut (any ctrl/alt/F key),
 #                api.every (timers), api.editor (replace the whole input box)
 #   components   api.screen / api.overlay / api.inline run a Component (render(width, height) -> lines, on_key, on_tick ...) on the whole terminal,
@@ -12846,7 +13001,7 @@ UI_WIDGET_MAX = 12            # rows an extension may show above / below the inp
 TICK_KEY = "\x00tick"         # what the idle input box gets when the screen of an extension changed (a timer, a status ...): it redraws
 SGR_SPLIT = re.compile(r"(\033\[[0-9;]*m)")
 ESC_ANY = re.compile(r"\033(?:\[[0-9;?]*[ -/]*[@-~]|\][^\a\033]*(?:\a|\033\\)|[@-Z\\-_])")
-UI_RENDER_KINDS = ("tool_call", "tool_result", "md_line", "banner", "turn_end")
+UI_RENDER_KINDS = ("tool_call", "tool_result", "md_line", "banner", "turn_end", "user_message", "message", "think", "diff", "status_line", "input_head")
 UIX = {"sig": None, "title": None, "chat": None, "steer": {}, "lock": threading.RLock()}
 EXT_EOF = object()            # an editor returns it to quit MshCode (like Ctrl+D)
 UI_STYLES = {"bold": "1", "dim": "2", "italic": "3", "underline": "4", "blink": "5", "reverse": "7", "strike": "9"}
@@ -13156,16 +13311,56 @@ def ui_theme_rebuild():
     if not THEME_BASE:
         THEME_BASE.update({k: g[k] for k in THEME_COLORS + THEME_SYMBOLS})
     g.update(THEME_BASE)
+    extra, sym_extra = {}, {}
+    UI_LAYOUT.clear()
+    UI_LAYOUT.update(UI_LAYOUT_BASE)
     for ext, th in PYEXT.get("themes", []):
         for k, v in (th.get("colors") or {}).items():
             k = str(k).upper()
             c = ui_sgr(v)
             if k in THEME_COLORS and c:
                 g[k] = sgr(c)
+            elif k in THEME_EXTRA and (c or str(v).strip().lower() in ("", "none")):
+                extra[k] = sgr(c) if c else ""
         for k, v in (th.get("symbols") or {}).items():
             k = str(k).upper()
             if k in THEME_SYMBOLS and v and (isinstance(v, str) and vis_width(v) <= 4 or k == "SPIN"):
                 g[k] = v
+            elif k in THEME_EXTRA_SYMBOLS and isinstance(v, str) and v and vis_width(v) <= 4:
+                sym_extra[k] = v
+        for k, v in (th.get("layout") or {}).items():
+            k = str(k).lower()
+            if k not in UI_LAYOUT_BASE:
+                continue
+            if k == "status" and v in ("below", "off"):
+                UI_LAYOUT[k] = v
+            elif k == "code_fill" and isinstance(v, bool):
+                UI_LAYOUT[k] = v
+            elif isinstance(UI_LAYOUT_BASE[k], int) and not isinstance(UI_LAYOUT_BASE[k], bool) and isinstance(v, int) and not isinstance(v, bool):
+                UI_LAYOUT[k] = max(1, min(500, v))
+    for k, par in THEME_EXTRA.items():  # a slot nobody set follows its parent
+        g["C_" + k] = extra[k] if k in extra else (g[par] if par else "")
+    for k, dflt in THEME_EXTRA_SYMBOLS.items():
+        g["Y_" + k] = sym_extra.get(k) or (g[dflt] if dflt in THEME_SYMBOLS else dflt)
+
+
+THEME_PRESETS = {
+    "nord": {"colors": {"ACC": "#88c0d0", "OK": "#a3be8c", "ERR": "#bf616a", "CODE": "#ebcb8b", "WARN": "#d08770", "DIM": "#7b88a1",
+                        "HEAD1": "bold #81a1c1", "HEAD2": "#88c0d0", "BULLET": "#81a1c1", "LINK": "#8fbcbb"}},
+    "dracula": {"colors": {"ACC": "#bd93f9", "OK": "#50fa7b", "ERR": "#ff5555", "CODE": "#f1fa8c", "WARN": "#ffb86c", "DIM": "#6272a4",
+                           "HEAD1": "bold #ff79c6", "HEAD2": "#bd93f9", "BULLET": "#8be9fd", "LINK": "#8be9fd"}},
+    "gruvbox": {"colors": {"ACC": "#83a598", "OK": "#b8bb26", "ERR": "#fb4934", "CODE": "#fabd2f", "WARN": "#fe8019", "DIM": "#928374",
+                           "HEAD1": "bold #d3869b", "HEAD2": "#83a598", "BULLET": "#8ec07c"}},
+    "solarized": {"colors": {"ACC": "#268bd2", "OK": "#859900", "ERR": "#dc322f", "CODE": "#b58900", "WARN": "#cb4b16", "DIM": "#657b83",
+                             "HEAD1": "bold #2aa198", "HEAD2": "#268bd2"}},
+    "light": {"colors": {"ACC": "#005f87", "OK": "#2e7d32", "ERR": "#b71c1c", "CODE": "#8a5a00", "WARN": "#b45309", "DIM": "#6b6b6b"}},
+    "mono": {"colors": {"ACC": "1", "OK": "39", "ERR": "1;4", "CODE": "3", "WARN": "1", "DIM": "2"}},
+    "ascii": {"symbols": {"PROMPT": ">", "DOT": "*", "RES": "`", "BAR": "|", "HR": "-", "BUL": "-", "QUO": "|", "TICK": "+", "CROSS": "x",
+                          "WARN_SYM": "!", "SPIN": "|/-\\", "CODE_BAR": "|", "CODE_TOP": "+-"}},
+}
+
+
+ui_theme_rebuild()  # now, so THEME_BASE is the look of MshCode itself and every slot exists
 
 
 # ---- the always-on screen of an extension: status items, rows above / below the input line, prompt, terminal title, timers
@@ -13218,6 +13413,11 @@ def ui_signature():
 def ui_poll():
     """Run the timers that are due, update the terminal title; True when something an extension shows has changed since the last call."""
     reg = ext_py(fast=True)
+    size = tuple(shutil.get_terminal_size((80, 24)))
+    if UIX.get("size") != size:
+        old, UIX["size"] = UIX.get("size"), size
+        if old is not None:
+            ext_py_emit_fast("terminal_resize", size[0], size[1])
     if not (reg["timers"] or reg["status"] or reg["widgets"] or reg["title"] or reg["prompt"]):
         return False
     if not UIX["lock"].acquire(False):
@@ -13257,6 +13457,26 @@ def ui_render(kind, name, *args):
     return None
 
 
+def ui_user_echo(text):
+    """How a message of the user is echoed (a string ending in a newline): an extension's user_message renderer, or MshCode's own."""
+    r = ui_render("user_message", None, text)
+    if r is not None:
+        return "".join(ui_clean(x) + R + "\n" for x in (r.split("\n") if isinstance(r, str) else [str(y) for y in r]))
+    return C_USER + PROMPT + " " + text + R + "\n"
+
+
+def status_line(width=None):
+    """The status line under the input line (None when layout status is off): an extension's status_line renderer, or MshCode's own."""
+    if UI_LAYOUT["status"] == "off":
+        return None
+    width, txt = width or max(1, cols() - 1), info_line()
+    r = ui_render("status_line", None, txt, width)
+    if r is not None:
+        r = r if isinstance(r, str) else (str(r[0]) if r else "")
+        return ansi_clip(ui_clean(r), width) + R
+    return C_STATUS + ansi_clip(txt, width) + R
+
+
 def ui_emit(r):
     for ln in (r.split("\n") if isinstance(r, str) else [str(x) for x in r]):
         w(ui_clean(ln) + R + "\n")
@@ -13266,7 +13486,7 @@ def show_result_ext(name, a, res, bad, edited):
     r = ui_render("tool_result", name, name, a, res, bad, edited)
     if r is not None:
         return ui_emit(r)
-    show_result(res, 1 if edited else 10, bad)
+    show_result(res, 1 if edited else UI_LAYOUT["result_lines"], bad)
     if edited:
         show_diff(a)
 
@@ -13787,13 +14007,40 @@ class _ExtAPIDeep:
         if self._merged and not self._dead:
             PYEXT["title"] = (self.name, value)
 
-    def theme(self, colors=None, symbols=None):
-        """Colors (ACC OK ERR CODE WARN DIM: 'bold #ff8800', 'red', 214 ...) and symbols (PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN) of MshCode itself."""
+    def theme(self, colors=None, symbols=None, preset=None):
+        """Colors and symbols of MshCode itself. Base colors: ACC OK ERR CODE WARN DIM. Deep color slots (each follows its parent until set, None/'' = no color):
+        USER INPUT HEAD1 HEAD2 HEAD3 BULLET NUMBER QUOTE FENCE CODEBLOCK LINK STRONG EM RULE TABLE_LINE TABLE_HEAD THINK TOOL TOOL_NAME RESULT RESULT_ERR
+        DIFF_ADD DIFF_DEL DIFF_MORE STATUS LIVE MENU_TITLE MENU_SEL MENU_ACT MENU_OFF MENU_HINT BTN_SEL BTN. A color is a spec like 'bold #ff8800', 'on_blue', 214.
+        Symbols: PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN, and POINTER CODE_BAR CODE_TOP DIFF_ADD DIFF_DEL CHECK_ON CHECK_OFF BTN_L BTN_R.
+        preset: one of THEME_PRESETS (nord dracula gruvbox solarized light mono ascii); colors / symbols given too are put on top of it."""
         if self._dead:
             return
-        self._reg("themes").append((self.name, {"colors": dict(colors or {}), "symbols": dict(symbols or {})}))
+        base = {}
+        if preset is not None:
+            base = THEME_PRESETS.get(str(preset).lower())
+            if base is None:
+                return self._bad("theme preset %r: use %s" % (preset, ", ".join(THEME_PRESETS)))
+        self._reg("themes").append((self.name, {"colors": dict(base.get("colors", {}), **dict(colors or {})),
+                                                 "symbols": dict(base.get("symbols", {}), **dict(symbols or {}))}))
         if self._merged:
             ui_theme_rebuild()
+
+    def layout(self, **opts):
+        """Numbers and switches of the screen: result_lines (10) result_width (200) call_width (160) diff_lines (4) diff_width (140) rule_width (60),
+        status ('below' | 'off': the line under the input box), code_fill (True: code blocks are padded to the full width, so a background color makes a block)."""
+        if self._dead:
+            return
+        bad = [k for k in opts if k not in UI_LAYOUT_BASE]
+        if bad:
+            self._bad("layout: unknown option %s (options: %s)" % (", ".join(bad), ", ".join(UI_LAYOUT_BASE)))
+        self._reg("themes").append((self.name, {"layout": {k: v for k, v in opts.items() if k in UI_LAYOUT_BASE}}))
+        if self._merged:
+            ui_theme_rebuild()
+
+    def slots(self):
+        """What can be changed: {'colors', 'symbols', 'layout', 'renderers', 'presets', 'events'}."""
+        return {"colors": list(THEME_COLORS + tuple(THEME_EXTRA)), "symbols": list(THEME_SYMBOLS + tuple(THEME_EXTRA_SYMBOLS)),
+                "layout": dict(UI_LAYOUT), "renderers": list(UI_RENDER_KINDS), "presets": list(THEME_PRESETS), "events": list(EXT_PY_EVENTS)}
 
     def renderer(self, kind, fn, name=None):
         """How something is drawn. kind: tool_call fn(name, args, err), tool_result fn(name, args, result, is_error, edited), md_line fn(line, md),
@@ -17363,6 +17610,150 @@ for line in sys.stdin:
             cmd_diff(new_chat())
             self.assertIn("no turn yet", sys.stdout.getvalue())
 
+    # ---------------------------------------------------------------- more hooks, deeper theme and layout
+    class TestMoreHooks(Base):
+        def make(self, code, name="more"):
+            self.put("ext/%s/ext.py" % name, textwrap.dedent(code))
+            return patched("EXT_DIR", self.path("ext"))
+
+        def test_new_events_are_known(self):
+            for ev in ("file_change", "tool_error", "permission", "permission_result", "slash_command", "chat_new", "chat_save", "chat_rename",
+                       "chat_delete", "cwd_change", "user_stop", "bg_start", "bg_end", "context_high", "error", "terminal_resize"):
+                self.assertIn(ev, EXT_PY_EVENTS)
+
+        def test_file_change_and_tool_error(self):
+            with self.make("""
+                def setup(api):
+                    api.data.clear()
+                    api.on("file_change", lambda info: open(api.dir + "/fc.txt", "a").write(info["action"] + ":" + info["who"] + "\\n"))
+                    api.on("tool_error", lambda name, a, res, who: open(api.dir + "/te.txt", "a").write(name + "\\n"))
+            """):
+                ext_py()
+                STATE.read_files.clear()
+                exec_tool("file", {"action": "write", "path": "x.txt", "content": "hi"})
+                exec_tool("file", {"action": "bogus"})
+                with open(self.path("ext/more/fc.txt")) as f:
+                    self.assertEqual(f.read(), "write:main\n")
+                with open(self.path("ext/more/te.txt")) as f:
+                    self.assertIn("file", f.read())
+
+        def test_permission_hook_can_only_deny(self):
+            with self.make("""
+                def setup(api):
+                    api.on("permission", lambda title, lines: "no " + title if "danger" in title else None)
+            """):
+                with patched("choose", return_value=0) as ch:
+                    self.assertFalse(confirm("danger zone", []))
+                    ch.assert_not_called()
+                    self.assertTrue(confirm("fine", []))
+                STATE.perm = "all"
+                self.assertTrue(confirm("danger zone", []))  # ALL PERMISSION never asks
+
+        def test_cwd_chat_and_error_events(self):
+            with self.make("""
+                def setup(api):
+                    log = lambda s: open(api.dir + "/log.txt", "a").write(s + "\\n")
+                    api.on("chat_new", lambda c: log("new"))
+                    api.on("chat_rename", lambda c, n: log("rename " + n))
+                    api.on("error", lambda where, msg, tb: log("error " + where))
+            """):
+                ext_py()
+                c = new_chat()
+                chat_set_title(c, c, "hello")
+                try:
+                    raise ValueError("boom")
+                except ValueError:
+                    crash("test place", show=False)
+                with open(self.path("ext/more/log.txt")) as f:
+                    t = f.read()
+                self.assertIn("new", t)
+                self.assertIn("rename hello", t)
+                self.assertIn("error test place", t)
+
+        def test_error_hook_that_fails_does_not_loop(self):
+            with self.make("""
+                def setup(api):
+                    def bad(*a):
+                        raise RuntimeError("again")
+                    api.on("error", bad)
+            """):
+                ext_py()
+                try:
+                    raise ValueError("x")
+                except ValueError:
+                    crash("first", show=False)  # returns at all = no endless recursion
+
+        def test_context_high_fires_once_per_level(self):
+            seen = []
+            with self.make("def setup(api):\n    pass\n"):
+                ext_py()
+                PYEXT["hooks"]["context_high"] = [("t", lambda chat, info: seen.append(info["level"]))]
+                c = new_chat()
+                UIX.pop("ctx_level", None)
+                with patched("context_window", return_value=1000):
+                    for tokens in (100, 710, 720, 860, 960, 100, 750):
+                        record_ctx(c, {"prompt": tokens})
+                self.assertEqual(seen, [70, 85, 95, 70])
+
+        def test_slash_command_can_be_blocked_by_hook(self):
+            with self.make("""
+                def setup(api):
+                    api.on("slash_command", lambda cmd, arg, chat: "locked" if cmd == "/mode" else None)
+            """):
+                self.assertIn("locked", ext_py_veto("slash_command", "/mode", "", new_chat()))
+                self.assertEqual(ext_py_veto("slash_command", "/copy", "", new_chat()), "")
+
+        def test_deep_theme_slots_follow_parents_and_can_be_set(self):
+            try:
+                self.assertEqual(C_HEAD1, ACC)
+                with self.make("""
+                    def setup(api):
+                        api.theme(colors={"HEAD1": "#ff0000", "ACC": "blue"}, symbols={"POINTER": "=>"})
+                """):
+                    ext_py()
+                    self.assertEqual(C_HEAD1, sgr("38;2;255;0;0") if COLOR else "")
+                    self.assertEqual(C_HEAD2, ACC)  # not set: follows its parent, which an extension changed
+                    self.assertEqual(Y_POINTER, "=>")
+            finally:
+                PYEXT["themes"] = []
+                ui_theme_rebuild()
+            self.assertEqual(Y_POINTER, PROMPT)
+
+        def test_theme_preset_and_layout(self):
+            try:
+                with self.make("""
+                    def setup(api):
+                        api.theme(preset="ascii")
+                        api.layout(result_lines=3, status="off", code_fill=True, nonsense=1)
+                """):
+                    ext_py()
+                    self.assertEqual(PROMPT, ">")
+                    self.assertEqual(UI_LAYOUT["result_lines"], 3)
+                    self.assertEqual(UI_LAYOUT["status"], "off")
+                    self.assertIsNone(status_line())
+                    self.assertIn("unknown option", sys.stdout.getvalue())
+            finally:
+                PYEXT["themes"] = []
+                ui_theme_rebuild()
+            self.assertEqual(UI_LAYOUT["result_lines"], 10)
+
+        def test_new_renderers(self):
+            try:
+                with self.make("""
+                    def setup(api):
+                        api.renderer("user_message", lambda t: "YOU> " + t)
+                        api.renderer("message", lambda lvl, t: "[%s] %s" % (lvl, t))
+                        api.renderer("status_line", lambda t, w: "STATUS")
+                """):
+                    ext_py()
+                    self.assertEqual(ui_user_echo("hi"), "YOU> hi" + R + "\n")
+                    say_ok("done")
+                    self.assertIn("[ok] done", sys.stdout.getvalue())
+                    self.assertIn("STATUS", status_line())
+            finally:
+                PYEXT["renderers"] = {}
+                ui_theme_rebuild()
+
     # ---------------------------------------------------------------- every top-level command and tool is wired up
     class TestWiring(Base):
         def test_every_tool_has_a_handler(self):
@@ -19006,7 +19397,7 @@ for line in sys.stdin:
     groups = [TestTextHelpers, TestMarkdown, TestEncoding, TestFileRead, TestFileWrite, TestFileEdit, TestAgents, TestGuard, TestReadonly, TestCmdAsk,
               TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestHarness, TestOsName, TestCdCommand, TestMarketExtensions, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
               TestDeleteHelpers, TestSkillParsing, TestSkillTool, TestWebHelpers, TestWebFetch, TestMcp, TestOAuthHelpers, TestPrice, TestModels,
-              TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestDeepExtension, TestUpdate]
+              TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestDeepExtension, TestMoreHooks, TestUpdate]
     loader, suite = unittest.TestLoader(), unittest.TestSuite()
     for g in groups:
         for t in loader.loadTestsFromTestCase(g):
