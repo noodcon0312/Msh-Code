@@ -152,8 +152,8 @@ def sgr(c):
     return "\033[%sm" % c if COLOR else ""
 
 
-R, BOLD, DIM, ITAL, UND, STK = sgr(0), sgr(1), sgr("38;5;245"), sgr(3), sgr(4), sgr(9)
-N_BOLD, N_ITAL, N_UND, N_STK, N_FG = sgr(22), sgr(23), sgr(24), sgr(29), sgr(39)
+R, BOLD, DIM, ITAL, UND, STK = sgr(0), "", sgr("38;5;245"), sgr(3), sgr(4), sgr(9)
+N_BOLD, N_ITAL, N_UND, N_STK, N_FG = "", sgr(23), sgr(24), sgr(29), sgr(39)
 ACC, OK, ERR, CODE = sgr("38;5;110"), sgr("38;5;108"), sgr("38;5;174"), sgr("38;5;180")  # soft blue, sage, rose, sand
 WARN, WARN_SYM = sgr("38;5;215"), "!"  # amber: something the user should read; ERR (rose) is for things that are broken or dangerous right now
 UNI = (sys.stdout.encoding or "").lower().replace("-", "").startswith("utf")
@@ -166,8 +166,8 @@ NL = "\u21b5" if UNI else "\\n"  # marks a line break inside a one-line field
 
 # ---- deep theme slots. Color slot K lives in the global C_K and follows its parent slot until an extension sets it (api.theme(colors={"K": ...})).
 # Symbol slot K lives in Y_K. A parent of "" = no color. See ui_theme_rebuild.
-THEME_EXTRA = {"USER": "ACC", "INPUT": "ACC", "HEAD1": "ACC", "HEAD2": "ACC", "HEAD3": "", "BULLET": "ACC", "NUMBER": "ACC", "QUOTE": "DIM", "FENCE": "DIM",
-               "CODEBLOCK": "CODE", "LINK": "", "STRONG": "", "EM": "", "RULE": "DIM", "TABLE_LINE": "DIM", "TABLE_HEAD": "", "THINK": "DIM",
+THEME_EXTRA = {"USER": "ACC", "INPUT": "ACC", "HEAD1": "ACC", "HEAD2": "ACC", "HEAD3": "ACC", "BULLET": "ACC", "NUMBER": "ACC", "QUOTE": "DIM", "FENCE": "DIM",
+               "CODEBLOCK": "CODE", "LINK": "", "STRONG": "ACC", "EM": "", "RULE": "DIM", "TABLE_LINE": "DIM", "TABLE_HEAD": "ACC", "THINK": "DIM",
                "TOOL": "ACC", "TOOL_NAME": "", "RESULT": "DIM", "RESULT_ERR": "ERR", "DIFF_ADD": "OK", "DIFF_DEL": "ERR", "DIFF_MORE": "DIM",
                "STATUS": "DIM", "LIVE": "DIM", "MENU_TITLE": "ACC", "MENU_SEL": "ACC", "MENU_ACT": "ACC", "MENU_OFF": "DIM", "MENU_HINT": "DIM",
                "BTN_SEL": "ACC", "BTN": "DIM"}
@@ -859,7 +859,7 @@ How to work:
 NATIVE_DOC = """
 ---
 TOOLS
-MshCode uses function calling: cmd, file, history, search, skill, memory, mcp, request, bg (and sub when it is listed). Results arrive in <result>. Finished background commands arrive in <system> with your next turn.
+Results arrive in <result>. Finished background commands arrive in <system> with your next turn.
 - Files: use file (read | write | edit). Read before you edit or overwrite. For edit, keep old short but unique; use write only for new files or full rewrites.
 - Everything else (run, build, test, git, searching code with grep/find): use cmd with the shell named in ENVIRONMENT.
 - When several tool calls are independent, make them in the same turn.
@@ -1058,22 +1058,12 @@ def env_line():
 
 
 def about_block():
-    """Project links and a guide to MshCode's own config files and folders, shown to the main AI under TOOLS."""
-    return ("\nMSHCODE\nGitHub: https://github.com/noodcon0312/Msh-Code\nRunning file: %(file)s\n"
-            "Config and data (when the user asks where something is stored or how to change it):\n"
-            "- Data folder: %(home)s (the MSH_HOME environment variable overrides it).\n"
-            "- config.json: model (current model: base_url, model, api_key as a key or env:NAME, max_tokens, temperature, top_p, top_k, effort, tool_mode auto|native|text, sub, context), "
-            "models (saved models by name; sub = used as Sub-Agent, sub_desc = what it is good at), text_models, skills and memory (entries by name), mcp ({name: {target: command or URL, key: token or env:NAME}}), current_chat, "
-            "search_engines (fallback order), FastAI-Model (name of a saved model), fastai_on and sub_on (false = switched off by /fastai or /sub), settings (max_steps, sub_max_steps, show_think, auto_compact, ask_cmd, cmd_readonly_extra, "
-            "skill_pack, freeze_system, keys, guard, sandbox_win, sandbox_ro, sandbox_net).\n"
-            "- chats/: one JSON file per chat (live messages and the compacted archive; pinned = pinned in /session, waiting = a permission box was not answered). projects/: one file per /project (title and the chats that belong to it; a chat names its project in its own file). subs/: Sub-Agent sessions, one file per chat, deleted with the chat or after 3 days untouched. cmdok/: commands approved with Always, per chat. shadow/ and undo/: /redo checkpoints. "
-            "images/: images from /img. history: input history. oauth.json: MCP login tokens. price.json: money spent and the maximum per chat. market_index.json: /market skill names. "
-            "vendor/mshbox.py: the downloaded Windows sandbox. debug.log: errors.\n"
-            "- Skills are read from .agents/skills or .claude/skills in the project (and its parents), %(home)s/skills (installed with /skill add), then ~/.agents/skills and ~/.claude/skills. "
-            "AGENTS.md in the project is added to your instructions.\n"
-            "- Prefer the menus over hand-editing: /connect, /model, /login, /fastai, /sub, /setting, /skill, /market, /memory, /mcp, /price, /mode. If the user edits config.json by hand, they must restart MshCode. "
-            "config.json holds API keys: never print them. /export saves everything into one zip and /import restores it.\n"
-            ) % {"file": os.path.abspath(__file__), "home": HOME}
+    """The project link and a short note on the running harness file, shown to the main AI under TOOLS."""
+    return ("\nMSHCODE\nGitHub: https://github.com/noodcon0312/Msh-Code\nRunning harness: %s\n"
+            "Read the harness file when the user wants to create an extension, get help with configuration, and similar.\n"
+            "Do not read all of it: use grep and save what you learn to memory.\n"
+            "The harness file changes often.\n"
+            "Never modify the harness file.\n") % os.path.abspath(__file__)
 
 
 def skills_line(head="SKILLS (read with the skill tool)"):
@@ -1332,7 +1322,7 @@ def grab_images(text):
     return imgs
 
 
-# ------------------------------------------------------------------ markdown trong terminal
+# ------------------------------------------------------------------ markdown in the terminal
 def md_inline(s):
     keep = []
 
@@ -1461,7 +1451,7 @@ class Printer:
         if not show_think():
             if not self.hid:
                 self.hid = True
-                w(C_THINK + ITAL + ("… thinking" if INCOGNITO else "… thinking (hidden)") + R + "\n")
+                w(C_THINK + ITAL + ("Thinking..." if INCOGNITO else "Thinking (hidden)") + R + "\n")
             return
         self.hid = False
         self.thinking = True
@@ -2048,7 +2038,7 @@ def cmd_mcp_auth(arg):
         except OAuthError as e:
             return say_fail("login failed: %s" % e)
         mcp_reset(name)
-        say_ok("%s signed in to %s (token stored at %s, readable only by you)" % (DOT, name, OAUTH_PATH))
+        say_ok("signed in to %s, token stored at %s and readable only by you" % (name, OAUTH_PATH))
     elif sub == "logout":
         with OAUTH_LOCK:
             db = oauth_load()
@@ -2061,7 +2051,7 @@ def cmd_mcp_auth(arg):
         if not rec or rec.get("target") != conf.get("target"):
             return p("%s: not logged in with OAuth" % name, DIM)
         left = rec.get("expires_at", 0) - time.time()
-        p("%s: logged in · issuer %s · scope %s · access token %s · %s" % (
+        p("%s: logged in, issuer %s, scope %s, access token %s, %s" % (
             name, rec.get("issuer"), rec.get("scope") or "(none)", "%s left" % human(left) if rec.get("expires_at") and left > 0 else
             "expired" if rec.get("expires_at") else "no expiry recorded", "has refresh token" if rec.get("refresh_token") else "no refresh token"), DIM)
 
@@ -3660,7 +3650,7 @@ def _tool_history(a, chat=None):
         rows = []
         for sc, i, lab, t, pos in hits[:lim]:
             snip = re.sub(r"\s+", " ", t[max(0, pos - 60):pos + 140]).strip()
-            rows.append("#%d [%s] (%d/%d keywords) %s%s%s" % (i, lab, sc, len(words), "…" if pos > 60 else "", snip, "…" if pos + 140 < len(t) else ""))
+            rows.append("#%d [%s] (%d/%d keywords) %s%s%s" % (i, lab, sc, len(words), "..." if pos > 60 else "", snip, "..." if pos + 140 < len(t) else ""))
         return "%d/%d messages match (the conversation has %d; read in full with action=read, index=#):\n%s" % (min(lim, len(hits)), len(hits), n, "\n".join(rows))
     if act == "read":
         try:
@@ -4436,8 +4426,8 @@ def install_chosen(root, chosen, label, source, yes=False):
     for c in chosen:
         n, total, scripts = skill_stats(root if not c["rel"] else os.path.join(root, *c["rel"].split("/")))
         lines.append("%s: %s" % (c["name"], c["desc"][:100]))
-        lines.append("    %d files, %d KB%s%s" % (n, total // 1024, " · ALREADY EXISTS, will overwrite" if os.path.isdir(os.path.join(SKILLS_HOME, c["name"])) else "",
-                                                " · has scripts: " + ", ".join(scripts[:4]) + (" ..." if len(scripts) > 4 else "") if scripts else ""))
+        lines.append("    %d files, %d KB%s%s" % (n, total // 1024, ", ALREADY EXISTS, will overwrite" if os.path.isdir(os.path.join(SKILLS_HOME, c["name"])) else "",
+                                                ", has scripts: " + ", ".join(scripts[:4]) + (" ..." if len(scripts) > 4 else "") if scripts else ""))
     lines.append("a skill is instructions for the AI (and may bundle scripts run via cmd): only install it if you trust this source.")
     if not yes and not confirm("Install %d skills from %s" % (len(chosen), label), lines):
         return p("cancelled", DIM)
@@ -4456,7 +4446,7 @@ def install_chosen(root, chosen, label, source, yes=False):
         finally:
             if not installed:  # whatever went wrong (the error still propagates): do not leave the half-copied stage folder behind
                 shutil.rmtree(stage, ignore_errors=True)
-        say_ok("%s installed skill %s -> %s" % (DOT, c["name"], dest))
+        say_ok("installed skill %s to %s" % (c["name"], dest))
     SKILL_CACHE["data"] = None
 
 
@@ -4774,7 +4764,7 @@ def market_preview(c):
         return say_fail("cannot read: %s" % e)
     n, total, scripts = skill_stats(d)
     p("%s%s" % (c["name"], "  (plugin %s)" % c["group"] if c["group"] else ""), BOLD)
-    p("%d files, %d KB%s" % (n, total // 1024, " · has scripts: " + ", ".join(scripts[:4]) if scripts else ""), DIM)
+    p("%d files, %d KB%s" % (n, total // 1024, ", has scripts: " + ", ".join(scripts[:4]) if scripts else ""), DIM)
     lines = body.splitlines()
     for ln in lines[:30]:
         p("  " + ln[:cols() - 4])
@@ -4791,7 +4781,7 @@ def market_skills(arg):
             refresh = True
         else:
             words.append(t.lower())
-    p("Markets: " + " · ".join("%s = %s" % (k, v["label"]) for k, v in MARKETS.items()), DIM)
+    p("Markets: " + ", ".join("%s = %s" % (k, v["label"]) for k, v in MARKETS.items()), DIM)
     rows = market_load(keys, refresh)
     if not rows:
         return p("nothing to show (see errors above, or check your network)", DIM)
@@ -4806,7 +4796,7 @@ def market_skills(arg):
         acts = ["Install the ticked skills (%d)" % len(picked), "Install all %d shown" % len(view),
                 "Filter by keyword...%s" % (" (now: %s)" % q if q else ""), "Clear the filter", "Back"]
         m = Menu(labels + acts, sel=sel, checks=[c["name"] in picked for c in view] + [None] * len(acts), height=14, side=True,
-                 title="%d skills%s   (%s = already installed)" % (len(view), " matching '%s'" % q if q else "", TICK))
+                 title="%d skills%s   (ticked = already installed)" % (len(view), " matching '%s'" % q if q else ""))
         m.tally = (len(view), "Install the ticked skills (%d)", len(picked - {c["name"] for c in view}))
         m.retally()
         r = choose("", [], m, box=False)
@@ -4943,7 +4933,7 @@ def ext_market_install(chosen):
             done += 1
             if c["id"] in (cfg_settings().get("ext_off") or []):  # it was turned off before: a fresh install is on
                 ext_set_on(c["id"], True)
-            say_ok("%s installed extension %s -> %s" % (DOT, c["name"], short_path(dest)))
+            say_ok("installed extension %s to %s" % (c["name"], short_path(dest)))
     if done:
         p("use /extension to turn an extension on or off, or to delete it", DIM)
 
@@ -4951,7 +4941,7 @@ def ext_market_install(chosen):
 def ext_market_preview(c):
     total = sum(s for _, s in c["files"])
     p(c["name"], BOLD)
-    p("%d files, %d KB · %s%s" % (len(c["files"]), total // 1024, "+".join(c["kinds"]), " · runs Python code (ext.py)" if "py" in c["kinds"] else ""), DIM)
+    p("%d files, %d KB, %s%s" % (len(c["files"]), total // 1024, "+".join(c["kinds"]), ", runs Python code (ext.py)" if "py" in c["kinds"] else ""), DIM)
     lines = c["about"].splitlines()
     for ln in lines[:30]:
         p("  " + ln[:cols() - 4])
@@ -4981,7 +4971,7 @@ def market_ext(arg):
             labels.append("%-28s %-18s %s" % (c["name"][:26] + mark, ("[%s]" % "+".join(c["kinds"]))[:18], c["desc"]))
         acts = ["Install the ticked extensions (%d)" % len(picked), "Filter by keyword...%s" % (" (now: %s)" % q if q else ""), "Clear the filter", "Back"]
         m = Menu(labels + acts, sel=sel, checks=[c["id"] in picked for c in view] + [None] * len(acts), height=14, side=True,
-                 title="%d extensions%s   (%s = already installed)" % (len(view), " matching '%s'" % q if q else "", TICK))
+                 title="%d extensions%s   (ticked = already installed)" % (len(view), " matching '%s'" % q if q else ""))
         m.tally = (len(view), "Install the ticked extensions (%d)", len(picked - {c["id"] for c in view}))
         m.retally()
         r = choose("", [], m, box=False)
@@ -6453,7 +6443,7 @@ class Live:
     def _head(self):
         if self.q:
             return C_INPUT + self.q["prompt"] + R
-        tag = (" btw" if self.btw else "") + (" +%d" % len(self.s.queue) if self.s.queue else "") + (" · " + PERM_LABEL[STATE.perm] if STATE.perm != "default" else "")
+        tag = (" btw" if self.btw else "") + (" +%d" % len(self.s.queue) if self.s.queue else "") + (", " + PERM_LABEL[STATE.perm] if STATE.perm != "default" else "")
         spin, el = SPIN[self.tick % len(SPIN)], human(time.time() - self.t0)
         r = ui_render("input_head", None, {"spinner": spin, "elapsed": el, "tag": tag, "prompt": ui_prompt(), "btw": bool(self.btw),
                                            "queued": len(self.s.queue), "perm": STATE.perm})  # an extension may draw the whole head
@@ -6841,7 +6831,7 @@ class Keys:
 
 # ------------------------------------------------------------------ box asking the user (permission to install / delete files)
 # ------------------------------------------------------------------ arrow-key menus: the keyboard only TYPES text; choosing is done with arrows + Enter
-ARR_UD, ARR_LR, ARROW = ("↑↓", "←→", "→") if UNI else ("up/down", "left/right", ">")
+ARR_UD, ARR_LR, ARROW = ("up/down", "left/right", ">")
 
 
 def clip(s, n):
@@ -6989,12 +6979,12 @@ class Menu:
         if self.hint:
             return self.hint
         if self.search:
-            return "type to search · %s move · Enter select · Esc %s" % (ARR_UD, "clears" if self.query else "cancel")
+            return "type to search, %s move, Enter select, Esc %s" % (ARR_UD, "clears" if self.query else "cancel")
         if self.horizontal:
-            return "%s move · Enter confirm · Esc cancel" % ARR_LR
+            return "%s move, Enter confirm, Esc cancel" % ARR_LR
         if self.checks is not None:
-            return "%s move · Enter ticks a box or runs an action%s · Esc back" % (ARR_UD, " · Right = preview" if self.side else "")
-        return "%s move · Enter select · Esc back" % ARR_UD
+            return "%s move, Enter ticks a box or runs an action%s, Esc back" % (ARR_UD, ", Right = preview" if self.side else "")
+        return "%s move, Enter select, Esc back" % ARR_UD
 
     def rows(self):
         """The lines to draw (the count never changes while the menu is open)."""
@@ -7014,7 +7004,7 @@ class Menu:
                     out.append("  " + ((C_MENU_SEL + BOLD + text + R) if i == self.sel else text))
                 else:
                     out.append("  " + (C_MENU_OFF + "(no match)" + R if n == 0 and i == 0 else ""))
-            more = " · %d/%d" % (self.sel + 1, n) if n > h else ""
+            more = ", %d/%d" % (self.sel + 1, n) if n > h else ""
             out.append(C_MENU_HINT + "  " + clip(self.hint_text() + more, wd - 2) + R)
             return out
         if self.horizontal:
@@ -7034,8 +7024,8 @@ class Menu:
                 body = self.edit_body(wd - 6) if self.editing and i == self.sel else self.items[i]
                 text = clip(("%s " % Y_POINTER if i == self.sel else "  ") + box + body, wd - 2)
                 out.append("  " + (C_MENU_OFF + text + R if i in self.disabled else (C_MENU_SEL + BOLD + text + R) if i == self.sel else (C_MENU_ACT + text + R) if act else text))
-        more = " · %d/%d" % (self.sel + 1, len(self.items)) if not self.horizontal and len(self.items) > self.height else ""
-        out.append(C_MENU_HINT + "  " + clip((("type a secret · - clears it · " if self.kind == "secret" else "type a value · ") + "Enter saves · Esc cancels" if self.editing else self.hint_text()) + more, wd - 2) + R)
+        more = ", %d/%d" % (self.sel + 1, len(self.items)) if not self.horizontal and len(self.items) > self.height else ""
+        out.append(C_MENU_HINT + "  " + clip((("type a secret, - clears it, " if self.kind == "secret" else "type a value, ") + "Enter saves, Esc cancels" if self.editing else self.hint_text()) + more, wd - 2) + R)
         return out
 
     def typed(self):
@@ -7101,7 +7091,7 @@ def choose(title, lines, m, stop=None, box=True):
     else:
         return None  # background thread while idle: nowhere to ask
     if box:
-        w(DIM + "  %s %s" % (ARROW, m.items[m.result] if m.result is not None else "cancelled") + R + "\n")
+        w(DIM + "  %s" % (m.items[m.result] if m.result is not None else "cancelled") + R + "\n")
     return m.result
 
 
@@ -8346,7 +8336,7 @@ def show_result(res, limit=10, err=None):
     for i, ln in enumerate(ls[:limit]):
         p(("  " + RES + " " if i == 0 else "    ") + ln[:UI_LAYOUT["result_width"]], C_RESULT_ERR if err else C_RESULT)
     if len(ls) > limit:
-        p("    … +%d lines" % (len(ls) - limit), DIM)
+        p("    ... +%d lines" % (len(ls) - limit), DIM)
 
 
 def show_diff(a):
@@ -8361,7 +8351,7 @@ def show_diff(a):
             for ln in ls[:nl]:
                 p("    %s %s" % (ch, ln[:nw]), col)
             if len(ls) > nl:
-                p("    %s … +%d lines" % (ch, len(ls) - nl), C_DIFF_MORE)
+                p("    %s ... +%d lines" % (ch, len(ls) - nl), C_DIFF_MORE)
     else:
         p("    %s %d lines" % (Y_DIFF_ADD, len(split_lines(str(a.get("content", ""))))), C_DIFF_ADD)
 
@@ -8444,7 +8434,7 @@ def record_ctx(chat, u):
 
 
 def auto_compact(chat, keep=""):
-    """Before each model call: if the real context (usage of the previous call) is already ≥ 90% of the window, compact automatically. If the window is unknown, do nothing."""
+    """Before each model call: if the real context (usage of the previous call) is already at least 90% of the window, compact automatically. If the window is unknown, do nothing."""
     if not cfg_settings().get("auto_compact", True):
         return False
     c = chat.get("ctx")
@@ -8678,7 +8668,7 @@ def _run_turn(chat, text, images, pre, api_text, info):
     if r is not None:
         ui_emit(r)
     else:
-        p("%s %s%s" % ("■ stopped ·" if STATE.stop.is_set() else "✓" if UNI else "", human(time.time() - t0), " · %d tools" % steps if steps else ""), DIM)
+        p("%s %s%s" % ("stopped" if STATE.stop.is_set() else "done", human(time.time() - t0), ", %d tool%s" % (steps, "" if steps == 1 else "s") if steps else ""), DIM)
 
 
 # ------------------------------------------------------------------ / commands
@@ -8707,14 +8697,14 @@ def ask(label, cur, cast=str, mask=False, choices=None, hint=None):
 
 
 MODEL_FIELDS = [  # (label, key, kind, hint)
-    ("base url", "base_url", "text", "Enter edits · empty = not set"),
-    ("model", "model", "text", "Enter edits · empty = not set"),
+    ("base url", "base_url", "text", "Enter edits, empty = not set"),
+    ("model", "model", "text", "Enter edits, empty = not set"),
     ("api key", "api_key", "secret", "Enter types a key, or env:NAME to read it from an environment variable (empty = keep, - = remove)"),
-    ("max token", "max_tokens", "int", "Enter edits · empty = not set"),
-    ("context window", "context", "int", "tokens · 0 = no auto-compaction · empty = auto-detect from the server"),
-    ("temp", "temperature", "float", "Enter edits · empty = not set"),
-    ("top p", "top_p", "float", "Enter edits · empty = not set"),
-    ("top k", "top_k", "int", "Enter edits · empty = not set"),
+    ("max token", "max_tokens", "int", "Enter edits, empty = not set"),
+    ("context window", "context", "int", "tokens, 0 = no auto-compaction, empty = auto-detect from the server"),
+    ("temp", "temperature", "float", "Enter edits, empty = not set"),
+    ("top p", "top_p", "float", "Enter edits, empty = not set"),
+    ("top k", "top_k", "int", "Enter edits, empty = not set"),
     ("effort", "effort", ["low", "medium", "high", "xhigh", None], "Enter switches the value"),
     ("tool mode", "tool_mode", ["auto", "native", "text"], "Enter switches the value"),
 ]
@@ -8736,7 +8726,7 @@ def edit_model(m):
     sel, wd = 0, max(len(f[0]) for f in MODEL_FIELDS)
     while True:
         labels = ["%-*s  %s" % (wd, lb, model_value(m, key, kind)) for lb, key, kind, _ in MODEL_FIELDS]
-        mn = Menu(labels + ["Back"], sel=sel, title="Model configuration", hint="%s move · Enter edits · Esc back" % ARR_UD)
+        mn = Menu(labels + ["Back"], sel=sel, title="Model configuration", hint="%s move, Enter edits, Esc back" % ARR_UD)
         for i, (lb, key, kind, hint) in enumerate(MODEL_FIELDS):
             mn.hints[i] = hint
             if isinstance(kind, str):
@@ -8822,11 +8812,11 @@ def manage_form(title, store_name, kind, name=None):
     old = store.get(name) if not new else None
     if kind == "text":
         d = {"name": name or "", "value": old or ""}
-        fields = [("name", "name", "text", "Enter edits · letters, digits, - _ ."),
-                  ("content", "value", "text", "Enter edits · %s = line break · type @path to load a file" % NL)]
+        fields = [("name", "name", "text", "Enter edits, letters, digits, - _ ."),
+                  ("content", "value", "text", "Enter edits, %s = line break, type @path to load a file" % NL)]
     else:
         d = {"name": name or "", "target": (old or {}).get("target", ""), "key": (old or {}).get("key", "")}
-        fields = [("name", "name", "text", "Enter edits · letters, digits, - _ ."), ("url/command", "target", "text", "Enter edits"),
+        fields = [("name", "name", "text", "Enter edits, letters, digits, - _ ."), ("url/command", "target", "text", "Enter edits"),
                   ("key", "key", "secret", "Enter types a new key (empty = keep the current one, - = remove it)")]
     def show(k, kd):
         v = d[k]
@@ -8840,7 +8830,7 @@ def manage_form(title, store_name, kind, name=None):
     while True:
         extra = (["View"] if kind == "text" and not new else []) + ["Delete" if not new else "Discard"]
         mn = Menu(["%-*s  %s" % (wd, lb, show(k, kd)) for lb, k, kd, _ in fields] + extra + ["Save"], sel=sel,
-                  title="%s: %s" % (title, name or "new"), hint="%s move · Enter edits · Esc saves" % ARR_UD)
+                  title="%s: %s" % (title, name or "new"), hint="%s move, Enter edits, Esc saves" % ARR_UD)
         for i, (lb, k, kd, hint) in enumerate(fields):
             mn.hints[i] = hint
             cur = "" if kd == "secret" else d[k].replace("\n", NL) if kind == "text" and k == "value" else d[k]
@@ -9013,7 +9003,7 @@ def cmd_fastai(arg=""):
         saved = fastai_saved()
         rows = [("on/off", "on" if fastai_on() else "off"), ("model", saved[0] if saved else "(not set)")]
         wd = max(len(k) for k, _ in rows)
-        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Fast AI", hint="%s move · Enter changes · Esc back" % ARR_UD)
+        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Fast AI", hint="%s move, Enter changes, Esc back" % ARR_UD)
         r = choose("", [], m, box=False)
         if r is None or r == len(rows):
             return
@@ -9033,7 +9023,7 @@ def sub_new():
         return
     m = models[names[r]]
     m["sub"] = True
-    desc = ask("description", m.get("sub_desc"), hint="what this model is good at: the main AI reads it to choose · Enter = keep · - = none")
+    desc = ask("description", m.get("sub_desc"), hint="what this model is good at: the main AI reads it to choose, Enter = keep, - = none")
     if desc:
         m["sub_desc"] = desc
     else:
@@ -9062,7 +9052,7 @@ def sub_model_menu():
         n = names[r]
         a = choose("", [], Menu(["Edit description", "Turn sub off", "Back"], title=n), box=False)
         if a == 0:
-            desc = ask("description", models[n].get("sub_desc"), hint="what this model is good at: the main AI reads it to choose · Enter = keep · - = none")
+            desc = ask("description", models[n].get("sub_desc"), hint="what this model is good at: the main AI reads it to choose, Enter = keep, - = none")
             if desc:
                 models[n]["sub_desc"] = desc
             else:
@@ -9117,7 +9107,7 @@ def sub_switch(on):
     if on and not sub_models_all():
         p("no model has sub on yet: /sub new", DIM)
     elif not on and any(j.status == "running" for j in SUBS.values()):
-        p("Sub-Agents already running keep going; the main AI just cannot start or manage them until it is on again", DIM)
+        p("Sub-Agents already running keep going; the main AI cannot start or manage them until it is on again", DIM)
 
 
 def cmd_sub(arg=""):
@@ -9135,7 +9125,7 @@ def cmd_sub(arg=""):
         rows = [("new", "add a model as Sub-Agent"), ("model", "%d callable" % len(sub_models_all())), ("session", "%d in this chat" % len(SUBS)),
                 ("on/off", "on" if sub_on() else "off")]
         wd = max(len(k) for k, _ in rows)
-        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Sub-Agents", hint="%s move · Enter opens · Esc back" % ARR_UD)
+        m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Sub-Agents", hint="%s move, Enter opens, Esc back" % ARR_UD)
         r = choose("", [], m, box=False)
         if r is None or r == len(rows):
             return
@@ -10384,7 +10374,7 @@ def cmd_logout(arg=""):
         p("not signed in to any account (/login)", DIM)
         return
     r = choose("", [], Menu([account_row(x, cur) for x in accounts] + ["Back"], title="Accounts (%d)   * = in use" % len(accounts),
-                            hint="%s move · Enter sign out · Esc back" % ARR_UD), box=False)
+                            hint="%s move, Enter sign out, Esc back" % ARR_UD), box=False)
     if r is None or r == len(accounts):
         return
     a = accounts[r]
@@ -10876,7 +10866,7 @@ def setting_tab(ti):
     while True:
         wd = max(len(label) for label, _, _ in items)
         labels = ["%-*s  %s" % (wd, label, "" if kind == "menu" else setting_value(kind, key)) for label, kind, key in items]
-        m = Menu(labels + ["Back"], sel=sel, title=name, hint="%s move · Enter changes a value (on/off switches at once) · Esc back" % ARR_UD)
+        m = Menu(labels + ["Back"], sel=sel, title=name, hint="%s move, Enter changes a value (on/off switches at once), Esc back" % ARR_UD)
         for i, (label, kind, key) in enumerate(items):
             if kind == "int":
                 m.edit_idx[i] = ("%-*s  " % (wd, label), setting_value(kind, key), "int")
@@ -10922,7 +10912,7 @@ def cmd_setting(arg=""):
 
 def cmd_key():
     rows = [("ctrl+j", "new line in the input box"),
-            ("esc ×2", "stop the AI while it is running"),
+            ("esc twice", "stop the AI while it is running"),
             ("shift+tab", "switch permission mode")]
     custom = [(key_cfg(a), d + (" while the AI is running" if a == "bg" else "")) for a, d in KEY_ACTIONS if key_cfg(a)]
     for k, d in rows + custom:
@@ -11076,7 +11066,7 @@ def show_chat(chat, limit=20):
     turns = [i for i, m in enumerate(msgs) if m.get("role") == "user" and utext(m)]
     start = turns[-limit] if limit and len(turns) > limit else 0
     if start:
-        p("  … %d earlier turns not shown (/history all shows everything)" % (len(turns) - limit), DIM)
+        p("  ... %d earlier turns not shown (/history all shows everything)" % (len(turns) - limit), DIM)
     for m in msgs[start:]:
         role, c = m.get("role"), msg_text(m)
         if role == "user":
@@ -11091,7 +11081,7 @@ def show_chat(chat, limit=20):
                 for ln in ls[1:8]:
                     p("  " + ln)
                 if len(ls) > 8:
-                    p("  … +%d lines" % (len(ls) - 8), DIM)
+                    p("  ... +%d lines" % (len(ls) - 8), DIM)
                 if m.get("images"):
                     p("  [%d images]" % len(m["images"]), DIM)
             elif c.lstrip().startswith("<system>Summary of the earlier conversation"):
@@ -11133,7 +11123,7 @@ def safety_line():
     if os.name == "nt" and win_box_wanted() and _mshbox() is None:
         return "err", "sandbox_win is on but mshbox is missing: commands will NOT run"
     if boxed(STATE.cwd):
-        return "ok", "sandbox: %s · only the project folder is writable" % (os.path.basename(SANDBOX) if SANDBOX else "mshbox (AppContainer, alpha)")
+        return "ok", "sandbox: %s, only the project folder is writable" % (os.path.basename(SANDBOX) if SANDBOX else "mshbox (AppContainer, alpha)")
     if not cfg_settings().get("ask_cmd", True):
         return "err", "NO SANDBOX, ask_cmd off: commands run without asking"
     return "warn", "no sandbox: dangerous commands refused, the rest ask first"
@@ -11147,20 +11137,20 @@ def banner(chat):
     m, room = CFG["model"], cols() - 4
     subs = sub_models()
     has_model = bool(m.get("model"))
-    model = (m.get("model") or "no model: type /login") + (" · sub: " + ", ".join(subs) if subs else "")
+    model = (m.get("model") or "no model: type /login") + (", sub: " + ", ".join(subs) if subs else "")
     if INCOGNITO:
         model = "Model"
     p("%s %s  %s" % (ACC + DOT + R, BOLD + "MshCode" + R, (DIM if has_model else ERR) + clip(model, max(10, room - 10)) + R))
-    pr = project_load(chat.get("project")) if chat.get("project") else None  # a session of a /project shows "project › chat"
-    name = (pr["title"] + " › " if pr else "") + chat["title"]
-    p("  %s · %s" % (short_path(STATE.cwd), clip(name, max(10, room - vis_width(short_path(STATE.cwd)) - 3))), DIM)
+    pr = project_load(chat.get("project")) if chat.get("project") else None  # a session of a /project shows "project: chat"
+    name = (pr["title"] + ": " if pr else "") + chat["title"]
+    p("  %s  %s" % (short_path(STATE.cwd), clip(name, max(10, room - vis_width(short_path(STATE.cwd)) - 3))), DIM)
     if INCOGNITO:
-        p("  / commands · Ctrl+J new line · Shift+Tab mode · Esc×2 stop", DIM)
+        p("  / commands, Ctrl+J new line, Shift+Tab mode, Esc twice to stop", DIM)
         return
     kind, text = safety_line()
     sym, col = {"ok": (TICK, OK), "warn": (WARN_SYM, WARN), "err": (WARN_SYM, ERR), "info": (DOT, ACC)}[kind]
     p("  %s %s" % (sym, clip(text, room - 2)), col)
-    p("  / commands · Ctrl+J new line · Shift+Tab mode · Esc×2 stop", DIM)
+    p("  / commands, Ctrl+J new line, Shift+Tab mode, Esc twice to stop", DIM)
 
 
 def startup_warnings():
@@ -11723,13 +11713,7 @@ def ext_py_details(e):
 
 
 def cmd_extension(arg=""):
-    """/extension: the extensions with their state; pick one to turn it on/off, see what its ext.py provides, or delete it. Off = none of it works (custom, safecmd, ext.py, menu).
-    /extension docs writes the API for Python extensions to a file; /extension new <name> makes a starting ext.py."""
-    word, _, rest = str(arg).strip().partition(" ")
-    if word == "docs":
-        return ext_docs_cmd()
-    if word == "new":
-        return ext_new_cmd(rest)
+    """/extension: the extensions with their state; pick one to turn it on/off, see what its ext.py provides, or delete it. Off = none of it works (custom, safecmd, ext.py, menu)."""
     sel = 0
     while True:
         exts = ext_load(every=True)
@@ -12283,8 +12267,6 @@ def slash_args(cmd, before):
                 return []
     elif cmd == "/market" and n == 0:
         return [("skills", "browse and install curated skills"), ("extensions", "browse and install verified extensions")]
-    elif cmd == "/extension" and n == 0:
-        return [("new", "make a starting ext.py"), ("docs", "write the extension API guide to a file")]
     elif cmd == "/fastai" and n == 0:
         return [("on", "turn Fast AI on"), ("off", "turn Fast AI off and keep its model"), ("model", "choose the model Fast AI uses")]
     elif cmd == "/sub" and n == 0:
@@ -12834,160 +12816,8 @@ def main():
             crash("the command")
 
 
-# ---- /extension docs, /extension new: the API written down, and a starting ext.py (so the AI itself can write an extension for you)
-EXT_DOC = r'''# MshCode extensions: the Python API
-
-An extension is a folder `~/.mshcode/extension/<name>/` with an `ext.py` that defines `setup(api)`. It is reloaded when the file changes.
-Errors are shown once and logged; they never stop MshCode. Everything below is on `api`.
-
-## Hooks: `api.on(event, fn)`
-| event | fn arguments | may return |
-|---|---|---|
-| `startup` | () | |
-| `shutdown` | () | |
-| `chat_switch` | (chat) | |
-| `input` | (text) | a str = the text the AI gets instead |
-| `turn_start` | (chat, text) | |
-| `before_step` | (chat, step, info) | a str / `{"inject": str, "stop": str}`: add a message before the next model call, or stop the turn |
-| `before_request` | (req) | `{"messages", "system", "tools", "model"}` (any of them) for THIS call. `model`: a saved model name, a model id, or a dict of settings put on the current model (`{"temperature": 0.2, "effort": "high"}`) |
-| `model_start` | (info) | |
-| `stream_delta` | (kind, text) | `kind` is `"text"` or `"think"`. A str = show this instead, `False` = show nothing. The chat keeps the original |
-| `model_end` | (chat, info) | |
-| `after_model` | (chat, msg) | a dict `{"content", "tool_calls"}` replacing the reply and its tool calls (`tool_calls`: `[{"name", "arguments"}]`) |
-| `before_tool` | (name, args, who) | a str = block the call (the AI is told why); a dict = new arguments |
-| `after_tool` | (name, args, result, who) | a str = the result the AI sees instead |
-| `before_cmd` | (cmd, cwd) | a str / False = refuse; `api.ASK` = ask the user |
-| `api_error` | (chat, error, info) | `"retry"` (3 times at most per turn) |
-| `before_compact` / `after_compact` | (chat, keep) / (chat, n) | before: a str = the summary |
-| `mode_change` | (old, new) | |
-| `model_change` | (name) | |
-| `turn_end` | (chat, info) | |
-| `after_turn` | (chat, text, cp0) | |
-| `file_change` | (info) `{path, action: write/edit, who, result}` | |
-| `tool_error` | (name, args, result, who) | |
-| `permission` | (title, lines) before an Allow/Deny box | `False` / a str = deny without asking (never allows; not in ALL PERMISSION mode) |
-| `permission_result` | (title, lines, allowed) | |
-| `slash_command` | (cmd, arg, chat) before a built-in `/command` | `False` / a str = block it |
-| `chat_new` / `chat_delete` | (chat) | |
-| `chat_save` | (chat) every save: keep it light | |
-| `chat_rename` | (chat, name) | |
-| `cwd_change` | (old, new) `/cd` or a `cd` of the AI | |
-| `user_stop` | (chat) you pressed Esc to stop the AI | |
-| `bg_start` / `bg_end` | (info) `{id, cmd, ...}` / `{id, cmd, status, rc, seconds}` | |
-| `context_high` | (chat, info) `{percent, tokens, window, level: 70/85/95}` once per level | |
-| `error` | (where, message, traceback) a bug inside MshCode itself | |
-| `terminal_resize` | (columns, rows) | |
-
-`req` (before_request) has: `chat step mode messages system tools model model_name who sub_id`. Change copies, or return new values.
-`info` has: `steps tools model_calls retries seconds stopped who sub_id`.
-
-### Sub-Agents
-`before_step`, `before_request`, `model_start`, `model_end`, `after_model`, `api_error`, `before_tool` and `after_tool` run for Sub-Agents too:
-look at `who` (`"main"` or `"sub"`) and `sub_id` in `info` / `req`. For a Sub-Agent `chat` is a small dict (`id sub_id title messages cwd`);
-`messages` is its live history. Two more events: `sub_start` `(info)` and `sub_end` `(info)` (`id status steps final error model`).
-`stream_delta` does not run for them (their output is not shown while they work). `api.steer(text, sub="<id>")`, `api.stop(sub="<id>")`, `api.subs()`.
-A `before_step` stop ends a Sub-Agent with that text as its error, so the main AI reads why.
-
-## Steering the AI
-`api.steer(text)` a message added before the model's next call. `api.send(text)` queue a message (or put it in the input box).
-`api.stop()` stop now. `api.cut_stream()` end the current reply here (call from `stream_delta`). `api.use_model(name)`, `api.models()`, `api.current_model()`.
-
-## The screen that is always on
-- `api.status(key, text_or_fn)` item in the status line under the input line. `None` removes it.
-- `api.widget(key, lines_or_fn(width), place="above"|"below")` up to 12 rows around the input line.
-- `api.prompt(text_or_fn)`, `api.title(text_or_fn)` (window title).
-- `api.every(seconds, fn)` timer: update status/widgets from it.
-- `api.theme(colors={"ACC": "#ff8800", "OK": "green"}, symbols={"PROMPT": "λ", "DOT": "*"}, preset="nord")`.
-  Base colors: ACC OK ERR CODE WARN DIM. Deep color slots (each follows its parent until you set it; `None` = no color):
-  USER INPUT HEAD1 HEAD2 HEAD3 BULLET NUMBER QUOTE FENCE CODEBLOCK LINK STRONG EM RULE TABLE_LINE TABLE_HEAD THINK TOOL TOOL_NAME RESULT RESULT_ERR
-  DIFF_ADD DIFF_DEL DIFF_MORE STATUS LIVE MENU_TITLE MENU_SEL MENU_ACT MENU_OFF MENU_HINT BTN_SEL BTN.
-  Symbols: PROMPT DOT RES BAR HR BUL QUO TICK CROSS WARN_SYM SPIN POINTER CODE_BAR CODE_TOP DIFF_ADD DIFF_DEL CHECK_ON CHECK_OFF BTN_L BTN_R.
-  Presets: nord dracula gruvbox solarized light mono ascii (what you pass in `colors` / `symbols` goes on top).
-- `api.layout(result_lines=10, result_width=200, call_width=160, diff_lines=4, diff_width=140, rule_width=60, status="below"|"off", code_fill=False)`.
-- `api.slots()` lists everything that can be changed (colors, symbols, layout, renderers, presets, events).
-- `api.renderer(kind, fn, name=None)`: `tool_call fn(name, args, err)`, `tool_result fn(name, args, result, is_error, edited)`, `md_line fn(line, md)`, `banner fn(chat)`, `turn_end fn(info)`,
-  `user_message fn(text)`, `message fn(level, text)` (level ok/fail/warn; `name="fail"` = only that level), `think fn(line)`, `diff fn(args)` (after a file edit/write),
-  `status_line fn(text, width)` (one line), `input_head fn(info)` (the part before the text while the AI works: `{spinner, elapsed, tag, prompt, btw, queued, perm}`).
-  Return lines (str or list; `[]` = nothing) or `None` for the normal look.
-- `api.shortcut("ctrl+g", "what it does", fn(chat))` a key; a returned str is sent as a message.
-- `api.editor(fn(prefill))` replace the input box. Return the line, or `api.EOF`.
-
-## Components: draw anything
-```python
-class Clock(api.Component):
-    tick = 0.5                                   # on_tick every 0.5 s (0 = never)
-    def render(self, width, height):             # list of lines; colors allowed
-        return [api.ui.center(time.strftime("%H:%M:%S"), width)]
-    def on_key(self, key):                       # api.ui.key(k) names: up down left right enter esc space ctrl+x alt+x f1 ...
-        if api.ui.key(key) in ("esc", "q"): self.ui.close("done")
-api.screen(Clock())        # whole terminal -> returns what was passed to close()
-api.overlay(Clock(), width=40, height=5)   # a box drawn over what is on the terminal (dim=False keeps the screen behind it bright)
-api.inline(Clock(), rows=3)                # rows in the scrollback
-```
-`self.ui` has `width height close(value) invalidate()`. Only changed rows are written, so 30 fps games are fine (`tick = 0.033`).
-`cursor = (x, y)` shows the text cursor. `grab_ctrl_c = True` lets the component see Ctrl+C (three presses in a second always close).
-Components also work from a tool or hook while the AI runs: they take the terminal, the AI's output waits and is replayed after.
-
-## api.ui (helpers; strings in, strings out)
-`width clip pad center wrap style strip key clean box(lines, width, title, style, color) table(rows, header, widths, max_width) bar(frac, width)`
-`spinner() hstack(blocks) Canvas(w, h)` with `.set(x, y, ch, style) .text(x, y, s, style) .rect(x, y, w, h, ch, style) .lines()`.
-Style specs: `"bold"`, `"red"`, `"bright_blue"`, `"on_black"`, `"#ff8800"`, `214` (256 colors); join with spaces.
-
-## Also
-`api.command(name, help, fn(chat, arg), args=...)`, `api.tool(name, description, params, fn(args))`, `api.tool_note(name, text)`,
-`api.menu/confirm/ask/say/info/ok/warn/fail`, `api.module("file.py")`, `api.data` + `api.save_data()` (state.json in your folder), `api.keys()` (raw keyboard), `api.transcript()`.
-'''
-
-EXT_TEMPLATE = '''"""{name}: a MshCode extension. Read ~/.mshcode/extension/API.md (or type /extension docs) for everything api can do."""
-import time
-
-
-def setup(api):
-    # a status item that updates by itself
-    api.every(1, lambda: api.status("clock", time.strftime("%H:%M")))
-
-    # a hook: count the tool calls of every turn and show it
-    state = {{"n": 0}}
-    api.on("before_tool", lambda name, args, who: state.update(n=state["n"] + 1))
-    api.on("turn_end", lambda chat, info: api.status("tools", "%d tool calls" % state["n"]))
-
-    # a command: /{cmd}
-    def hello(chat, arg):
-        api.ok("hello from {name} " + arg)
-    api.command("{cmd}", "say hello", hello)
-'''
-
-
-def ext_docs_cmd():
-    path = os.path.join(EXT_DIR, "API.md")
-    try:
-        os.makedirs(EXT_DIR, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(EXT_DOC)
-    except OSError as e:
-        return say_fail("could not write %s: %s" % (short_path(path), e))
-    say_ok("extension API written to %s (tell the AI to read it, then ask it to write the extension you want)" % short_path(path))
-
-
-def ext_new_cmd(name):
-    name = re.sub(r"[^a-z0-9_-]+", "-", str(name).lower()).strip("-") or "my-extension"
-    d = os.path.join(EXT_DIR, name)
-    if os.path.exists(d):
-        return say_fail("%s already exists" % short_path(d))
-    try:
-        os.makedirs(d)
-        with open(os.path.join(d, "ext.py"), "w", encoding="utf-8") as f:
-            f.write(EXT_TEMPLATE.format(name=name, cmd=name if name[0].isalpha() else "x" + name))
-        with open(os.path.join(d, "describe.md"), "w", encoding="utf-8") as f:
-            f.write("Starting point: a status item, a hook and a command.\n")
-    except OSError as e:
-        return say_fail("could not create %s: %s" % (short_path(d), e))
-    ext_docs_cmd()
-    say_ok("created %s: edit ext.py, it reloads by itself" % short_path(d))
-
-
 # ------------------------------------------------------------------ deep extensions: loop hooks, steering, UI toolkit, components, themes
-# What an ext.py can reach beyond the first hooks (written to ~/.mshcode/extension/API.md by /extension docs; the text is EXT_DOC below):
+# What an ext.py can reach beyond the first hooks:
 #   agent loop   turn_start, turn_end, before_step (steer / stop), before_request (change messages, system, tools, MODEL, parameters),
 #                model_start, stream_delta (change or hide what streams on screen), model_end, after_model (rewrite the reply and its tool calls),
 #                api_error (retry), mode_change, model_change, chat_switch, startup, shutdown
@@ -14740,7 +14570,7 @@ def run_tests(argv):
             sys.stdout.truncate(0)
             sys.stdout.seek(0)
             banner(c)
-            self.assertIn("P › alpha", sys.stdout.getvalue())
+            self.assertIn("P: alpha", sys.stdout.getvalue())
 
         def test_move_a_chat_into_a_project_from_session(self):
             other = project_new("Q")
@@ -18663,16 +18493,6 @@ for line in sys.stdin:
             with self.make(code):
                 with self.assertRaises(EOFError):
                     read_input()
-
-        def test_api_docs_and_scaffold(self):
-            with patched("EXT_DIR", self.path("ext")):
-                cmd_extension("docs")
-                self.assertIn("before_request", self.get("ext/API.md").decode("utf-8"))
-                cmd_extension("new Hello World!")
-                self.assertTrue(os.path.isfile(self.path("ext", "hello-world", "ext.py")))
-                self.assertIn("/hello-world", ext_py()["cmds"])
-                cmd_extension("new hello world")
-                self.assertIn("already exists", sys.stdout.getvalue())
 
         def test_state_file(self):
             code = """
