@@ -14,14 +14,15 @@ Msh Code is an agentic coding tool that runs in your terminal. Just a single Pyt
 py mshcode.py
 ```
 
-**macOS**
+**Linux & macOS**
 ```
 python3 mshcode.py
 ```
 
-**Linux**
+**Npm**
 ```
-python3 mshcode.py
+npm install -g msh-code@latest
+mshcode
 ```
 
 ## Bugs
