@@ -77,12 +77,28 @@ REAL_HOME = os.environ.get("MSH_HOME") or os.path.join(os.path.expanduser("~"), 
 HOME = os.environ.get("MSH_INCOGNITO_HOME") or REAL_HOME
 TEMP_PATH = os.path.join(REAL_HOME, "temp.json")  # {"always": true}: /incognito always
 CFG_PATH, CHAT_DIR = os.path.join(HOME, "config.json"), os.path.join(HOME, "chats")
-SHADOW_DIR, IMG_DIR, UNDO_DIR = (os.path.join(HOME, d) for d in ("shadow", "images", "undo"))
+SHADOW_DIR, UNDO_DIR = (os.path.join(HOME, d) for d in ("shadow", "undo"))
+IMG_DIR = os.path.join(tempfile.gettempdir(), "mshcode-img")  # pasted clipboard images: OS temp folder, old files removed at start
 HIST_PATH = os.path.join(HOME, "history")
 EXT_DIR, SUBS_DIR = os.path.join(HOME, "extension"), os.path.join(HOME, "subs")  # SUBS_DIR: one file per chat with its Sub-Agent sessions
 PROJECT_DIR = os.path.join(HOME, "projects")  # /project: one small file per project, {id, title, sessions: {chat id: its working directory}}
-for _d in (HOME, CHAT_DIR, SHADOW_DIR, IMG_DIR, UNDO_DIR, EXT_DIR, SUBS_DIR, PROJECT_DIR):
+for _d in (HOME, CHAT_DIR, SHADOW_DIR, UNDO_DIR, EXT_DIR, SUBS_DIR, PROJECT_DIR):
     os.makedirs(_d, exist_ok=True)
+
+
+def clean_img_dir(days=3):
+    """Delete pasted images older than `days` from the temp folder (and the folder itself when empty)."""
+    try:
+        for f in os.listdir(IMG_DIR):
+            fp = os.path.join(IMG_DIR, f)
+            if time.time() - os.path.getmtime(fp) > days * 86400:
+                os.remove(fp)
+        os.rmdir(IMG_DIR) if not os.listdir(IMG_DIR) else None
+    except OSError:
+        pass
+
+
+clean_img_dir()
 
 LOG_PATH, LOG_MAX, _LOG_SEEN = os.path.join(HOME, "debug.log"), 512 * 1024, {}
 
@@ -659,7 +675,78 @@ WIN_ALT = {("\x00", chr(first + i)): "\x1b" + ch for row, first in (("qwertyuiop
 MAC_OPT = {"å": "a", "∫": "b", "ç": "c", "∂": "d", "ƒ": "f", "©": "g", "˙": "h", "∆": "j", "˚": "k", "¬": "l", "µ": "m", "ø": "o",
            "π": "p", "œ": "q", "®": "r", "ß": "s", "†": "t", "√": "v", "∑": "w", "≈": "x", "¥": "y", "Ω": "z"}
 BP_ON, BP_OFF, BP_START, BP_END = "\x1b[?2004h", "\x1b[?2004l", "\x1b[200~", "\x1b[201~"   # bracketed paste (macOS / Linux terminals)
-KEY_RESERVED = set("czsqmjhuwi")   # ctrl+<letter> already used by the terminal / input box (ctrl+i = Tab, ctrl+j = new line)
+KEY_RESERVED = set("czsqmjhuwiv")   # ctrl+<letter> already used by the terminal / input box (ctrl+i = Tab, ctrl+j = new line)
+
+
+_WIN_ANC = None
+
+
+def win_ancestors():
+    """Process ids of this program and its parents (the shell, the terminal): used to tell whether the terminal window has the focus."""
+    global _WIN_ANC
+    if _WIN_ANC is None:
+        import ctypes
+        from ctypes import wintypes
+
+        class PE(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+        parent, ids = {}, set()
+        k = ctypes.windll.kernel32
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k.CreateToolhelp32Snapshot(2, 0)
+        pe = PE()
+        pe.dwSize = ctypes.sizeof(PE)
+        ok = k.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            parent[pe.th32ProcessID] = pe.th32ParentProcessID
+            ok = k.Process32NextW(snap, ctypes.byref(pe))
+        k.CloseHandle(snap)
+        pid = os.getpid()
+        while pid and pid not in ids:
+            ids.add(pid)
+            pid = parent.get(pid, 0)
+        _WIN_ANC = ids
+    return _WIN_ANC
+
+
+def win_ctrl_v_down():
+    """Windows only: Ctrl+V is held right now AND the window of our terminal has the focus. Windows Terminal swallows Ctrl+V when the clipboard has
+    only an image (nothing reaches stdin), so the key state is the only sign of it."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        # 0x8000 = held now, 0x0001 = pressed since the last look: a very short (synthetic) Ctrl+V, e.g. from the Win+V history, is caught that way too
+        if not (u.GetAsyncKeyState(0x11) & 0x8001 and u.GetAsyncKeyState(0x56) & 0x8001) or u.GetAsyncKeyState(0x12) & 0x8000:
+            return False
+        fg = u.GetForegroundWindow()
+        if fg == ctypes.windll.kernel32.GetConsoleWindow():
+            return True
+        pid = wintypes.DWORD(0)
+        u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        anc = win_ancestors()
+        return pid.value in anc if anc else True
+    except (OSError, AttributeError, ValueError, ImportError):
+        return False
+
+
+IMG_NOTE = "[reading image...]"  # shown in the input while the clipboard image is being read (both input boxes)
+
+
+def image_tag(text, marks):
+    """Marker for a newly pasted image: the lowest [Image N] not in `text`. Images whose marker is gone from the text are dropped first.
+    marks: {"[Image N]": path} of the images pasted into this message so far."""
+    for t in list(marks):
+        if t not in text:
+            if marks[t] in STATE.images:
+                STATE.images.remove(marks[t])
+            del marks[t]
+    n = 1
+    while "[Image %d]" % n in marks:
+        n += 1
+    return "[Image %d]" % n
 
 
 class Paste(str):
@@ -1280,6 +1367,7 @@ def copy_text(t):
 
 def clipboard_image():
     """Grab the image from the clipboard, save as png. Returns the path or None."""
+    os.makedirs(IMG_DIR, exist_ok=True)
     path = os.path.join(IMG_DIR, "%s-%s.png" % (datetime.now().strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:4]))
     ps = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing;$i=[Windows.Forms.Clipboard]::GetImage();"
           "if($i){$i.Save('%s',[Drawing.Imaging.ImageFormat]::Png)}")
@@ -1326,7 +1414,7 @@ def as_image_path(t):
 
 
 def grab_images(text):
-    """Image paths in the message (files dragged into the terminal) + images attached with /img."""
+    """Image paths in the message (files dragged into the terminal) + images pasted with Ctrl+V."""
     imgs, STATE.images = list(STATE.images), []
     try:
         toks = shlex.split(text, posix=(os.name != "nt"))
@@ -2422,6 +2510,9 @@ def popen(cmd, cwd, script=None, **kw):
     kw.setdefault("bufsize", 0)  # read raw bytes: BgJob decodes UTF-8 itself and handles \\r of progress bars
     kw.update(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env)
     if os.name == "nt":
+        # CREATE_NO_WINDOW: the command gets its own hidden console. Without it a program such as `more` (or anything that opens CONIN$) reads the keys
+        # typed in OUR console and swallows them, so Esc Esc never reached us while it ran. stdin=DEVNULL does not prevent that.
+        kw["creationflags"] = kw.get("creationflags", 0) | 0x08000000
         if win_box_for(cwd):
             return win_box_popen(cmd, cwd, script, {k: env[k] for k in ("PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "PYTHONUTF8", "PYTHONIOENCODING", "LC_ALL", "MSH_INPUT") if k in env})
         if script and "\n" in script:
@@ -6651,12 +6742,14 @@ class Live:
                 return
             if k in NAV_NAMES and not isinstance(k, Paste):  # arrows have no job while the AI is running and no menu is open
                 return
+            if not self.q and (k == "\x16" or (isinstance(k, Paste) and not k.strip())):  # Ctrl+V / a paste with no text: the clipboard may hold an image
+                self.buf += self.paste_image()
+                self._draw()
+                return
             if k == "\x1b":
                 if self.q:
                     self.q["ans"] = None
                     self.q["ev"].set()
-                elif self.btw:
-                    self.btw, self.buf = False, ""
                 elif time.time() - self.last_esc <= ESC_GAP:
                     self.last_esc = 0.0
                     self.stop_ai()
@@ -6690,33 +6783,51 @@ class Live:
                 self.buf += k
             self._draw()
 
+    def paste_image(self):
+        """The [Image N] marker of the clipboard image just attached ('' = there is none)."""
+        self.buf += IMG_NOTE
+        self._draw()
+        im = clipboard_image()
+        self.buf = self.buf[:-len(IMG_NOTE)] if self.buf.endswith(IMG_NOTE) else self.buf.replace(IMG_NOTE, "")
+        if not im:
+            return ""
+        marks = self.__dict__.setdefault("marks", {})
+        tag = image_tag(self.buf, marks)
+        STATE.images.append(im)
+        marks[tag] = im
+        return tag
+
     def submit(self):
         text, self.buf = self.buf.strip(), ""
+        marks = self.__dict__.setdefault("marks", {})
+        for t_ in list(marks):  # an [Image N] marker deleted from the text drops its image
+            if t_ not in text and marks[t_] in STATE.images:
+                STATE.images.remove(marks[t_])
+        marks.clear()
         if self.q:
             self.q["ans"] = text
             self.q["ev"].set()
             return
-        if self.btw:
-            self.btw = False
-            return self.start_btw(text) if text else None
-        if text == "/btw":
-            self.btw = True
-        elif text.startswith("/btw "):
-            self.start_btw(text[5:].strip())
+        if text == "/btw" or text.startswith("/btw "):
+            q = text[5:].strip()
+            if q:
+                self.start_btw(q, grab_images(q))
+            else:
+                say_fail("usage: /btw <quick question>")
         elif text == "/stop":
             self.stop_ai()
         elif re.match(r"/(session|exit)(\s|$)", text):
             cmd, _, arg = text[1:].partition(" ")
             self.want = (cmd, arg.strip())  # the keyboard loop carries it out (the AI keeps working)
         elif text.startswith("/"):
-            print_line("AI is running: only /btw, /stop, /session and /exit work (or press Esc twice)", DIM)
+            print_line("AI is running: only /btw <question>, /stop, /session and /exit work (or press Esc twice)", DIM)
         elif text:
             self.s.queue.append((text, grab_images(text)))
             print_line("(queued, sent when the AI finishes)", DIM)
 
-    def start_btw(self, q):
+    def start_btw(self, q, images=None):
         print_line("btw: asking ...", DIM)
-        threading.Thread(target=btw_run, args=(self.chat, q), daemon=True).start()
+        threading.Thread(target=btw_run, args=(self.chat, q, images), daemon=True).start()
 
 
 
@@ -6731,7 +6842,7 @@ class Keys:
     depth = 0
 
     def __enter__(self):
-        self.pending, self.carry = [], ""
+        self.pending, self.carry, self.v_held = [], "", False
         if termios:
             self.fd = sys.stdin.fileno()
             self.old = termios.tcgetattr(self.fd)
@@ -6748,6 +6859,8 @@ class Keys:
             if Keys.depth == 1:  # bracketed paste: the terminal wraps a paste in ESC[200~ ... ESC[201~
                 sys.stdout.write(BP_ON)
                 sys.stdout.flush()
+        elif msvcrt:
+            win_ctrl_v_down()  # reading the key state once clears a stale "pressed since the last look" flag (e.g. the Ctrl+V used to start this program)
         return self
 
     def __exit__(self, *a):
@@ -6847,7 +6960,17 @@ class Keys:
         while time.time() < end:
             if msvcrt.kbhit():
                 return self._win_key(nav)
-            time.sleep(0.02)
+            if win_ctrl_v_down():  # Ctrl+V held: if the terminal sends nothing within 0.25 s (clipboard = image only) report it as Ctrl+V ourselves
+                if not self.v_held:
+                    self.v_held, t0 = True, time.time()
+                    while time.time() - t0 < 0.25:
+                        if msvcrt.kbhit():
+                            return self._win_key(nav)
+                        time.sleep(0.01)
+                    return "\x16"
+            else:
+                self.v_held = False
+            time.sleep(0.004)
         return None
 
 
@@ -8679,7 +8802,12 @@ def _run_turn(chat, text, images, pre, api_text, info):
                 if len(batch) > 1:
                     results = exec_parallel([(c["name"], a) for c, a in zip(batch, args)], exec_tool, STATE.stop)
                 else:
-                    results = [batch[0].get("error") or ("(the user stopped, this command did not run)" if STATE.stop.is_set() else exec_tool(batch[0]["name"], args[0]))]
+                    if batch[0].get("error"):
+                        results = [batch[0]["error"]]
+                    elif STATE.stop.is_set():
+                        results = ["(the user stopped, this command did not run)"]
+                    else:  # a worker thread, like several calls at once: Esc Esc ends the wait at once even when the tool is stuck before its own stop check
+                        results = exec_parallel([(batch[0]["name"], args[0])], exec_tool, STATE.stop)
                 for c, a, res in zip(batch, args, results):
                     steps += 1
                     info["tools"] = steps
@@ -10252,10 +10380,13 @@ def cmd_branch(chat):
     return b
 
 
-def btw_run(chat, q):
-    """Quick question: uses the whole conversation as context, NO tools, NOT written into the chat."""
+def btw_run(chat, q, images=None):
+    """Quick question: uses the whole conversation as context, NO tools, NOT written into the chat. images = pictures pasted with it."""
     try:
-        msgs = list(chat["messages"]) + [{"role": "user", "content": "<user>(quick question /btw) %s</user>" % q}]
+        um = {"role": "user", "content": "<user>(quick question /btw) %s</user>" % q}
+        if images:
+            um["images"] = images
+        msgs = list(chat["messages"]) + [um]
         reply = fastai_btw(msgs)  # Fast AI (with read-only tools); None when it is not set or failed
         if reply is None:
             reply, _ = chat_stream(msgs, build_system("none"), None, "text", ctl=Ctl())
@@ -10266,10 +10397,12 @@ def btw_run(chat, q):
     except (ApiError, Stopped) as e:
         say_fail("btw error: %s" % e)
 def cmd_btw(chat, q):
-    q = q or field("btw " + PROMPT).strip()
-    if q:
-        print_line("btw: asking ...", DIM)
-        btw_run(chat, q)
+    """/btw <question>: one line like /goal, so a pasted image goes with it."""
+    q = (q or "").strip()
+    if not q:
+        return say_fail("usage: /btw <quick question>")
+    print_line("btw: asking ...", DIM)
+    btw_run(chat, q, grab_images(q))
 
 
 # ------------------------------------------------------------------ /login, /reload
@@ -10903,7 +11036,7 @@ HELP = [("/connect", "add, edit or delete models by hand"),
         ("/sub", "manage Sub-Agent models and sessions"),
         ("/reload", "restart MshCode in the same chat"),
         ("/incognito", "restart with a new chat and nothing saved"),
-        ("/update", "install a newer MshCode (npm or GitHub)"),
+        ("/update", "install a newer MshCode"),
         ("/skill", "add, find, list, remove or update skills"),
         ("/market", "browse and install skills or extensions"),
         ("/history", "show the chat again with the compacted part"),
@@ -10918,7 +11051,6 @@ HELP = [("/connect", "add, edit or delete models by hand"),
         ("/price", "show the money spent in this chat"),
         ("/export", "save all data into one zip"),
         ("/import", "load a zip made by /export"),
-        ("/img", "attach the clipboard image to the next message"),
         ("/redo", "roll back the latest turn"),
         ("/diff", "show the files changed in the latest turn"),
         ("/doctor", "check the setup and run the self-tests"),
@@ -11421,7 +11553,7 @@ def attach_loop(s, redraw=True):
                 while s.running() and lv.want is None:
                     try:
                         k = kb.get(0.03 if lv.comp_active() else 0.1, True)
-                        if not k:
+                        if not k and not isinstance(k, Paste):
                             lv.spin()
                         else:
                             lv.key(k)  # a paste is one Paste: its line breaks stay in the text and never send it
@@ -12461,6 +12593,29 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
     def choices():
         return slash_items("".join(buf)) if menu and not done and buf and cur == len(buf) and "\n" not in buf else []
 
+    marks = {}  # "[Image N]" marker in the text -> its file; a marker deleted from the text drops its image
+
+    def paste_image():
+        """Ctrl+V (or a paste with no text) while the clipboard holds an image: attach it and show an [Image N] marker. True = done."""
+        nonlocal cur
+        if not multi:
+            return False
+        note = IMG_NOTE  # reading the clipboard takes a moment: show that something is happening
+        buf[cur:cur] = list(note)
+        cur += len(note)
+        draw()
+        im = clipboard_image()
+        del buf[cur - len(note):cur]
+        cur -= len(note)
+        if not im:
+            return False
+        STATE.images.append(im)
+        tag_ = image_tag("".join(buf), marks)  # also forgets the images whose marker was deleted from the text
+        marks[tag_] = im
+        buf[cur:cur] = list(tag_)
+        cur += len(tag_)
+        return True
+
     def line_start(pos):
         return "".join(buf).rfind("\n", 0, pos) + 1
 
@@ -12539,13 +12694,16 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
     try:
         while True:
             k = getkey()
-            if not k:
+            if not k and not isinstance(k, Paste):  # (an empty Paste is a Ctrl+V with no text on the clipboard: maybe an image)
                 continue
             if len(k) == 1 and "\ud800" <= k <= "\udbff":  # emoji outside the BMP: Windows returns the two surrogate halves separately
                 k2 = getkey()
                 if k2 and len(k2) == 1 and "\udc00" <= k2 <= "\udfff":
                     k = (k + k2).encode("utf-16", "surrogatepass").decode("utf-16")
             pasted = isinstance(k, Paste) or (len(k) > 1 and k[0] != "\x1b" and ("\r" in k or "\n" in k))
+            if pasted and not paste_text(k).strip() and paste_image():  # nothing to paste as text: maybe the clipboard holds an image
+                pasted = False
+                k = ""
             if pasted:  # a paste only adds text: its line breaks are line breaks (or spaces in a one-line field), never Enter
                 ins = paste_text(k)
                 if not multi:
@@ -12555,6 +12713,10 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
             its = choices()
             if pasted:
                 pass
+            elif k == "":  # an image was just pasted: only redraw
+                pass
+            elif k == "\x16":  # Ctrl+V: attach the clipboard image if there is one (Windows: see win_ctrl_v_down; macOS/Linux: the terminal sends Ctrl+V itself or an empty paste)
+                paste_image()
             elif k == TICK_KEY:  # something an extension shows changed: only redraw
                 pass
             elif k == "\t":
@@ -12576,6 +12738,9 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
                 draw()
                 write_raw("\r\n\033[J")
                 line = "".join(buf)
+                for t_, im_ in marks.items():
+                    if t_ not in line and im_ in STATE.images:
+                        STATE.images.remove(im_)
                 if record and line.strip() and (not WIN_HIST or WIN_HIST[-1] != line):
                     WIN_HIST.append(line)
                 return line
@@ -12878,10 +13043,6 @@ def main():
                 cmd_diff(chat, arg)
             elif cmd == "/doctor":
                 cmd_doctor(arg)
-            elif cmd == "/img":
-                im = clipboard_image()
-                STATE.images.append(im) if im else None
-                print_line("attached image (%d) to the next message." % len(STATE.images) if im else "no image in the clipboard.", OK if im else ERR)
             elif cmd == "/clear":
                 clear_screen()
                 banner(chat)
