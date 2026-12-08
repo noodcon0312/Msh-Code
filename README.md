@@ -25,9 +25,15 @@ npm install -g msh-code@latest
 mshcode
 ```
 
+## Other features
+
+`/doctor`: runs the self-tests.
+
+`/update`: installs a newer version.
+
 ## Bugs
 
-Please report bugs in [Issues](../../issues).
+Please report bugs in [Issues](https://github.com/noodcon0312/Msh-Code/issues/new).
 
 ## License
 
