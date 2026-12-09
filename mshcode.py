@@ -168,8 +168,8 @@ def ansi(c):
     return "\033[%sm" % c if COLOR else ""
 
 
-RESET, BOLD, DIM, ITAL, UND, STK = ansi(0), "", ansi("38;5;245"), ansi(3), ansi(4), ansi(9)
-N_BOLD, N_ITAL, N_UND, N_STK, N_FG = "", ansi(23), ansi(24), ansi(29), ansi(39)
+RESET, BOLD, DIM, ITAL, UND, STK = ansi(0), ansi(1), ansi("38;5;245"), ansi(3), ansi(4), ansi(9)
+N_BOLD, N_ITAL, N_UND, N_STK, N_FG, N_BG = ansi(22), ansi(23), ansi(24), ansi(29), ansi(39), ansi(49)
 
 
 def light_background():
@@ -181,10 +181,12 @@ def light_background():
 
 
 if light_background():  # pastel colors vanish on white: use the darker shades of the same hues, and a darker grey
-    DIM = ansi("38;5;242")
+    DIM, FAINT = ansi("38;5;242"), ansi("38;5;247")
     ACC, OK, ERR, CODE = ansi("38;5;25"), ansi("38;5;29"), ansi("38;5;131"), ansi("38;5;94")  # blue, green, rose, brown
+    INLINE_BG = ansi("48;5;254")
     WARN, WARN_SYM = ansi("38;5;130"), "!"
 else:
+    FAINT, INLINE_BG = ansi("38;5;241"), ansi("48;5;237")  # FAINT: the model's thinking, a step darker than DIM (results, hints)
     ACC, OK, ERR, CODE = ansi("38;5;110"), ansi("38;5;108"), ansi("38;5;174"), ansi("38;5;180")  # soft blue, sage, rose, sand
     WARN, WARN_SYM = ansi("38;5;215"), "!"  # amber: something the user should read; ERR (rose) is for things that are broken or dangerous right now
 
@@ -198,16 +200,16 @@ NL = "\u21b5" if UNI else "\\n"  # marks a line break inside a one-line field
 
 # ---- deep theme slots. Color slot K lives in the global C_K and follows its parent slot until an extension sets it (api.theme(colors={"K": ...})).
 # Symbol slot K lives in Y_K. A parent of "" = no color. See ui_theme_rebuild.
-THEME_EXTRA = {"USER": "ACC", "INPUT": "ACC", "HEAD1": "ACC", "HEAD2": "ACC", "HEAD3": "ACC", "BULLET": "ACC", "NUMBER": "ACC", "QUOTE": "DIM", "FENCE": "DIM",
-               "CODEBLOCK": "CODE", "LINK": "", "STRONG": "ACC", "EM": "", "RULE": "DIM", "TABLE_LINE": "DIM", "TABLE_HEAD": "ACC", "THINK": "DIM",
+THEME_EXTRA = {"USER": "ACC", "INPUT": "ACC", "HEAD1": "", "HEAD2": "", "HEAD3": "", "BULLET": "DIM", "NUMBER": "DIM", "QUOTE": "DIM", "FENCE": "DIM",
+               "CODEBLOCK": "", "LINK": "", "STRONG": "", "EM": "", "RULE": "DIM", "TABLE_LINE": "DIM", "TABLE_HEAD": "", "THINK": "FAINT",
                "TOOL": "ACC", "TOOL_NAME": "", "RESULT": "DIM", "RESULT_ERR": "ERR", "DIFF_ADD": "OK", "DIFF_DEL": "ERR", "DIFF_MORE": "DIM",
                "STATUS": "DIM", "LIVE": "DIM", "MENU_TITLE": "ACC", "MENU_SEL": "ACC", "MENU_ACT": "ACC", "MENU_OFF": "DIM", "MENU_HINT": "DIM",
-               "BTN_SEL": "ACC", "BTN": "DIM", "BOX": "ACC", "BOX_TITLE": "ACC", "BOX_TEXT": "CODE"}
+               "BTN_SEL": "ACC", "BTN": "DIM", "BOX": "DIM", "BOX_TITLE": "WARN", "BOX_TEXT": ""}
 THEME_EXTRA_SYMBOLS = {"POINTER": "PROMPT", "CODE_BAR": BOX[2], "CODE_TOP": BOX[0] + BOX[3], "DIFF_ADD": "+", "DIFF_DEL": "-",
                        "CHECK_ON": "[x]", "CHECK_OFF": "[ ]", "BTN_L": "[ ", "BTN_R": " ]",
                        "BOX_TL": BOX[0] + BOX[3], "BOX_BL": BOX[1], "BOX_SIDE": BOX[2], "BOX_LINE": BOX[3]}
 UI_LAYOUT_BASE = {"result_lines": 10, "result_width": 200, "call_width": 160, "diff_lines": 4, "diff_width": 140, "rule_width": 60,
-                  "status": "below", "code_fill": False, "box_width": 64}
+                  "status": "below", "code_fill": False, "box_width": 80}
 UI_LAYOUT = dict(UI_LAYOUT_BASE)
 for _k, _par in THEME_EXTRA.items():
     globals()["C_" + _k] = globals()[_par] if _par else ""
@@ -224,7 +226,14 @@ def cols():
     return max(20, shutil.get_terminal_size((80, 24)).columns)
 
 
+_OUT = {"tail": "", "kind": ""}  # the last characters written (no colors, no \\r) and the kind of the last block: see gap() and block()
+
+
 def write_raw(s):
+    s = s.replace(PAD, " ")
+    t = re.sub(r"\033\[[0-9;?]*[A-Za-z]|\r", "", s)
+    if t:
+        _OUT["tail"] = (_OUT["tail"] + t)[-3:]
     lv = cur_live()
     if lv is not None:
         lv.write(s)
@@ -237,6 +246,130 @@ def write_raw(s):
 
 def print_line(s="", c="", end="\n"):
     write_raw(c + s + (RESET if c else "") + end)
+
+
+# ---- layout grid. Markers (the dot, the prompt, ! and the frames) sit at column 0, the text that belongs to a marker at column 2 and what hangs
+# under that text (tool results, diffs) at column 4. Every block that wraps does it at a word, with the continuation lines under the text.
+IND = "  "
+
+
+def room():
+    """Columns a line may use. One less than the window, so a full line never makes the terminal wrap by itself."""
+    return max(20, cols() - 1)
+
+
+def _split_ansi(s):
+    return re.findall(r"\033\[[0-9;]*m|\s+|[^\s\033]+|\033", s)
+
+
+def _sgr_closes(tok):
+    """For a closing color code (22 23 24 29 39 49) -> a test that is true for the opening codes it closes; None for any other code."""
+    m = re.fullmatch(r"\033\[(\d+)m", tok)
+    if not m:
+        return None
+    kinds = {"22": lambda n: n in (1, 2), "23": lambda n: n == 3, "24": lambda n: n == 4, "29": lambda n: n == 9,
+             "39": lambda n: 30 <= n <= 38 or 90 <= n <= 97, "49": lambda n: 40 <= n <= 48 or 100 <= n <= 107}
+    f = kinds.get(m.group(1))
+    return (lambda a: (lambda mm: bool(mm) and f(int(mm.group(1))))(re.match(r"\033\[(\d+)", a))) if f else None
+
+
+def wrap_ansi(s, width, first="", rest=None):
+    """One string (it may hold color codes) -> list of lines of at most `width` columns, broken at spaces. `first` starts the first line, `rest` every
+    other one (default: blanks as wide as `first`). A word longer than a line is cut. The colors that are on at a break are closed there and
+    opened again on the next line, so a line never leaks its color into the margin."""
+    rest = " " * vis_width(first) if rest is None else rest
+    width = max(8, width)
+    lines, cur, w, active, pend = [], first, vis_width(first), [], ""
+    base = vis_width(first)
+
+    def newline():
+        nonlocal cur, w, pend, base
+        lines.append(cur.rstrip().replace(PAD, " ") + (RESET if active else ""))
+        cur, w, pend = rest + "".join(active), vis_width(rest), ""
+        base = w
+
+    for tok in _split_ansi(s):
+        if tok.startswith("\033"):
+            if pend:  # the space before a color code is written first, so it is never inside the color (the blank before an inline-code background)
+                cur, w, pend = cur + pend, w + len(pend), ""
+            if tok in ("\033[0m", "\033[m"):
+                active.clear()
+            else:
+                gone = _sgr_closes(tok)
+                if gone:  # a closing code: what it closes is no longer on, so the next line must not open it again
+                    active[:] = [a for a in active if not gone(a)]
+                else:
+                    active.append(tok)
+            cur += tok
+        elif tok.isspace():
+            pend = " " if w > base else ""
+        else:
+            tw = vis_width(tok)
+            if w + len(pend) + tw > width and w > base:
+                newline()
+            while tw > width - w:  # a word that is longer than the line: cut it
+                take, used = "", 0
+                for ch in tok:
+                    cw = vis_width(ch)
+                    if w + used + cw > width:
+                        break
+                    take, used = take + ch, used + cw
+                if not take:
+                    break
+                cur += pend + take
+                w += len(pend) + used
+                tok, tw, pend = tok[len(take):], tw - used, ""
+                newline()
+            cur += pend + tok
+            w += len(pend) + tw
+            pend = ""
+    lines.append(cur.rstrip().replace(PAD, " ") + (RESET if active else ""))
+    return lines
+
+
+def say_wrapped(s, c="", first="", rest=None, end="\n"):
+    """print_line for a text of any length: broken at words, continuation lines under the text."""
+    for ln in wrap_ansi(s, room(), first, rest):
+        write_raw(c + ln + (RESET if c else "") + end)
+
+
+def gap():
+    """One blank line, unless the last line is blank already or nothing was shown yet."""
+    t = _OUT["tail"]
+    if t and not t.endswith("\n\n"):
+        write_raw("\n" if t.endswith("\n") else "\n\n")
+
+
+def block(kind):
+    """A block of `kind` starts. Blocks of different kinds are one blank line apart; a tool call and its result (and the next call) stay packed."""
+    last, _OUT["kind"] = _OUT["kind"], kind
+    if last and last != kind:
+        gap()
+
+
+# ---- one frame for everything that is boxed: the question box, code blocks and tables. A top line with the title, a bar on the left, a closing line.
+def frame_width():
+    return max(24, min(room(), UI_LAYOUT["box_width"]))
+
+
+def frame_top(title=""):
+    if not title:
+        return C_BOX + Y_BOX_TL + Y_BOX_LINE * max(2, frame_width() - vis_width(Y_BOX_TL)) + RESET + "\n"
+    head = Y_BOX_TL + " "
+    return C_BOX + head + BOLD + C_BOX_TITLE + title + RESET + C_BOX + " " + Y_BOX_LINE * max(2, frame_width() - vis_width(head + title) - 1) + RESET + "\n"
+
+
+def frame_row(text=""):
+    return C_BOX + Y_BOX_SIDE + RESET + ((" " + text) if text else "") + "\n"
+
+
+def frame_bottom():
+    return C_BOX + Y_BOX_BL + Y_BOX_LINE * (frame_width() - 1) + RESET + "\n"
+
+
+def frame_rows(text, style=""):
+    """One line of text -> the frame rows it takes (wrapped to the inside of the frame)."""
+    return "".join(frame_row(style + ln + (RESET if style else "")) for ln in wrap_ansi(text, frame_width() - 2)) if text else frame_row()
 
 
 def _sym(s, sym):
@@ -252,7 +385,11 @@ def _say(level, s, sym, col):
     r = ui_render("message", level, level, str(s))  # an extension may draw it
     if r is not None:
         return ui_emit(r)
-    print_line(_sym(str(s), sym), col)
+    block("note")
+    body = _sym(str(s), sym)
+    txt = body.lstrip()
+    lead = body[:len(body) - len(txt)]
+    say_wrapped(txt[len(sym) + 1:], col, lead + sym + " ", lead + "  ")
 
 
 def say_ok(s):
@@ -732,6 +869,27 @@ def win_ctrl_v_down():
         return pid.value in anc if anc else True
     except (OSError, AttributeError, ValueError, ImportError):
         return False
+
+
+def clipboard_kind():
+    """Windows only, instant (no PowerShell): what the clipboard holds. 'text' (text wins, even when an image comes along, as from Word/Excel),
+    'image', 'none', or None = cannot tell (other systems, or the call failed: the caller then falls back to the slow image read)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+        u.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+        have = lambda f: bool(u.IsClipboardFormatAvailable(f))
+        if have(13) or have(1) or have(7) or have(15):  # unicode text, text, OEM text, file list (Explorer copy): the terminal pastes text
+            return "text"
+        png = u.RegisterClipboardFormatW("PNG")
+        if have(8) or have(17) or have(2) or (png and have(png)):  # DIB, DIBV5, bitmap, PNG
+            return "image"
+        return "none"
+    except (OSError, AttributeError, ValueError, ImportError):
+        return None
 
 
 IMG_NOTE = "[reading image...]"  # shown in the input while the clipboard image is being read (both input boxes)
@@ -1464,6 +1622,9 @@ def grab_images(text):
 
 
 # ------------------------------------------------------------------ markdown in the terminal
+PAD = "\ue002"  # the padding inside an inline-code background: no word break may separate it from the code; it prints as a plain space
+
+
 def md_inline(s):
     keep = []
 
@@ -1471,7 +1632,7 @@ def md_inline(s):
         keep.append(v)
         return "\ue000%d\ue001" % (len(keep) - 1)
 
-    s = re.sub(r"(`+)(.+?)\1", lambda m: k(CODE + m.group(2).strip() + N_FG), s)
+    s = re.sub(r"(`+)(.+?)\1", lambda m: k(INLINE_BG + PAD + m.group(2).strip() + PAD + N_BG), s)
     s = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|~>$])", lambda m: k(m.group(1)), s)
     s = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)[^)]*\)", lambda m: k(DIM + "[image %s] %s" % (m.group(1), m.group(2)) + N_FG), s)
     s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", lambda m: C_LINK + UND + m.group(1) + N_UND + (N_FG if C_LINK else "") + k(DIM + " (%s)" % m.group(2) + N_FG), s)
@@ -1483,11 +1644,24 @@ def md_inline(s):
     return re.sub("\ue000(\\d+)\ue001", lambda m: keep[int(m.group(1))], s)
 
 
+def cut_width(s, first, rest=None):
+    """A line of code (no word breaks) -> pieces of at most `first` columns, the later ones `rest` columns."""
+    rest, out, cur, w, lim = first if rest is None else rest, [], "", 0, first
+    for ch in s:
+        cw = vis_width(ch)
+        if w + cw > lim and cur:
+            out.append(cur)
+            cur, w, lim = "", 0, rest
+        cur, w = cur + ch, w + cw
+    return out + [cur]
+
+
 class MdStream:
-    """Render markdown line by line while the model streams (an unfinished line waits)."""
+    """Render markdown line by line while the model streams (an unfinished line waits). Text is broken at words; code and tables sit in the same frame
+    as the question box."""
 
     def __init__(self):
-        self.buf, self.fence, self.table = "", None, []
+        self.buf, self.fence, self.table, self.after_frame = "", None, [], False
 
     def feed(self, t):
         self.buf += t
@@ -1500,18 +1674,31 @@ class MdStream:
             line, self.buf = self.buf, ""
             self.line(line)
         self.flush_table()
+        if self.fence:
+            self.close_code()
         self.fence = None
+
+    def close_code(self):
+        write_raw(frame_bottom())
+        self.after_frame = True
+
+    def start_text(self):
+        if self.after_frame:  # the line after a frame starts a new block
+            self.after_frame = False
+            gap()
 
     def line(self, line):
         r = ui_render("md_line", None, line, self)  # an extension may draw this line itself
         if r is not None:
             return ui_emit(r)
+        inner = frame_width() - 2
         if self.fence:
             if line.strip().startswith(self.fence):
                 self.fence = None
+                self.close_code()
             else:
-                body = ansi_pad(line, max(1, cols() - 6)) if UI_LAYOUT["code_fill"] else line
-                write_raw("  " + C_FENCE + Y_CODE_BAR + RESET + " " + C_CODEBLOCK + body + RESET + "\n")
+                for i, piece in enumerate(cut_width(line.expandtabs(4).rstrip(), inner, inner - 2)):
+                    write_raw(frame_row(C_CODEBLOCK + ("  " if i else "") + piece + RESET if piece else ""))
             return
         if line.lstrip().startswith("|"):
             self.table.append(line)
@@ -1519,25 +1706,32 @@ class MdStream:
         self.flush_table()
         m = re.match(r"^\s*(```+|~~~+)\s*([\w+#.-]*)", line)
         if m:
+            gap()
             self.fence = m.group(1)
-            if m.group(2):
-                write_raw("  " + C_FENCE + Y_CODE_TOP + " " + m.group(2) + RESET + "\n")
+            write_raw(frame_top(m.group(2)))
             return
+        if not line.strip():
+            if not self.after_frame:
+                gap()
+            return
+        self.start_text()
         m = re.match(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$", line)
         if m:
-            write_raw((C_HEAD1 if len(m.group(1)) == 1 else C_HEAD2 if len(m.group(1)) == 2 else C_HEAD3) + BOLD + md_inline(m.group(2)) + RESET + "\n")
+            say_wrapped(md_inline(m.group(2)), (C_HEAD1 if len(m.group(1)) == 1 else C_HEAD2 if len(m.group(1)) == 2 else C_HEAD3) + BOLD)
         elif re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", line):
-            write_raw(C_RULE + HR * min(cols(), UI_LAYOUT["rule_width"]) + RESET + "\n")
+            write_raw(C_RULE + HR * min(room(), UI_LAYOUT["rule_width"]) + RESET + "\n")
         elif re.match(r"^(\s*)[-*+]\s+", line):
             m = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
-            write_raw(m.group(1) + C_BULLET + BUL + RESET + " " + md_inline(m.group(2)) + "\n")
+            lead = " " * (len(m.group(1).expandtabs(4)) // 2 * 2)
+            say_wrapped(md_inline(m.group(2)), "", lead + C_BULLET + BUL + RESET + " ", lead + "  ")
         elif re.match(r"^(\s*)\d+[.)]\s+", line):
             m = re.match(r"^(\s*)(\d+[.)])\s+(.*)$", line)
-            write_raw(m.group(1) + C_NUMBER + m.group(2) + RESET + " " + md_inline(m.group(3)) + "\n")
+            lead = " " * (len(m.group(1).expandtabs(4)) // 2 * 2)
+            say_wrapped(md_inline(m.group(3)), "", lead + C_NUMBER + m.group(2) + RESET + " ", lead + " " * (len(m.group(2)) + 1))
         elif re.match(r"^\s*>", line):
-            write_raw(C_QUOTE + QUO + " " + RESET + md_inline(re.sub(r"^\s*>\s?", "", line)) + "\n")
+            say_wrapped(md_inline(re.sub(r"^\s*>\s?", "", line)), "", C_QUOTE + QUO + RESET + " ", C_QUOTE + QUO + RESET + " ")
         else:
-            write_raw(md_inline(line) + "\n")
+            say_wrapped(md_inline(line))
 
     def flush_table(self):
         rows, self.table = self.table, []
@@ -1552,21 +1746,31 @@ class MdStream:
 
         if len(rows) < 2 or not all(re.match(r"^:?-+:?$", c) for c in split(rows[1])):
             for r in rows:
-                write_raw(md_inline(r) + "\n")
+                say_wrapped(md_inline(r))
             return
+        self.start_text()
         head, n = split(rows[0]), len(split(rows[0]))
         grid = [[md_inline(c) for c in head]] + [[md_inline(c) for c in (split(r) + [""] * n)[:n]] for r in rows[2:]]
         wid = [max(vis_width(g[j]) for g in grid) for j in range(n)]
-        line = lambda g, st="": (" " + C_TABLE_LINE + BAR + RESET + " ").join(st + g[j] + " " * (wid[j] - vis_width(g[j])) + (RESET if st else "") for j in range(n))
-        if sum(wid) + 3 * (n - 1) <= cols():
-            write_raw(line(grid[0], BOLD + C_TABLE_HEAD) + "\n" + C_TABLE_LINE + (HR + "┼" + HR if UNI else "-+-").join(HR * x for x in wid) + RESET + "\n")
+        inner = frame_width() - 2
+        gap()
+        write_raw(frame_top())
+        if sum(wid) + 3 * (n - 1) <= inner:
+            line = lambda g, st="": (" " + C_TABLE_LINE + BAR + RESET + " ").join(st + g[j] + (RESET if st else "") + " " * (wid[j] - vis_width(g[j])) for j in range(n))
+            write_raw(frame_row(line(grid[0], BOLD + C_TABLE_HEAD)))
+            write_raw(frame_row(C_TABLE_LINE + (HR + "┼" + HR if UNI else "-+-").join(HR * x for x in wid) + RESET))
             for g in grid[1:]:
-                write_raw(line(g) + "\n")
-        else:  # table too wide: each row becomes a "column: value" block
-            for g in grid[1:]:
+                write_raw(frame_row(line(g)))
+        else:  # too wide for the frame: each row becomes a block of "column: value" lines
+            for k, g in enumerate(grid[1:]):
+                if k:
+                    write_raw(frame_row(C_TABLE_LINE + HR * 12 + RESET))
                 for j in range(n):
-                    write_raw(DIM + re.sub(r"\033\[[0-9;]*m", "", grid[0][j]) + ": " + RESET + g[j] + "\n")
-                write_raw(DIM + HR * 20 + RESET + "\n")
+                    label = re.sub(r"\033\[[0-9;]*m", "", grid[0][j]) + ": "
+                    for ln in wrap_ansi(g[j], inner, DIM + label + RESET, " " * vis_width(label)):
+                        write_raw(frame_row(ln))
+        write_raw(frame_bottom())
+        self.after_frame = True
 
 
 class Printer:
@@ -1583,7 +1787,9 @@ class Printer:
             if r is not None:
                 ui_emit(r)
             else:
-                write_raw(C_THINK + ITAL + line + RESET + "\n")
+                if line.strip():
+                    block("think")
+                    say_wrapped(line.strip(), C_THINK + ITAL, IND, IND)
 
     def think(self, t):
         t = ext_stream_filter("think", t)  # extensions (stream_delta) may change or hide what is shown
@@ -1592,7 +1798,8 @@ class Printer:
         if not show_think():
             if not self.hid:
                 self.hid = True
-                write_raw(C_THINK + ITAL + ("Thinking..." if INCOGNITO else "Thinking (hidden)") + RESET + "\n")
+                block("think")
+                write_raw(C_THINK + ITAL + IND + ("Thinking..." if INCOGNITO else "Thinking (hidden)") + RESET + "\n")
             return
         self.hid = False
         self.thinking = True
@@ -1622,6 +1829,8 @@ class Printer:
 
     def _out(self, s):
         if s:
+            if not self.any and s.strip():
+                block("text")
             self.any = True
             self.md.feed(s)
 
@@ -2370,8 +2579,8 @@ def sweep_bats():
 # Fail closed: when enabled, a sandbox that cannot start means the command does not run. Commands approved through the request tool run outside it.
 # A copy of mshbox.py next to mshcode.py wins (your own copy). Otherwise the pinned release is used: downloaded once, with your confirmation, from one
 # fixed commit and verified against the SHA256 below before it is saved AND before every load. Bump both constants together to upgrade.
-MSHBOX_COMMIT = "71c3c1bc8b33d73917d7aee3a017421d8851e16e"
-MSHBOX_SHA256 = "ad36bf6e1f36bc58dbf0075ebabdd16ab40d7d84ec0aba24f68acb573d60418c"
+MSHBOX_COMMIT = "093ecbf15b1736fd4757561e617b487265620f5d"
+MSHBOX_SHA256 = "13e59a8b8f51e8863748bea50b6740c475a807cb95c59b06e68229fc39a586bb"
 MSHBOX_URL = "https://raw.githubusercontent.com/mondk32/mshbox/%s/mshbox.py" % MSHBOX_COMMIT
 _MSHBOX = []
 _MSHBOX_BAD = []  # set when the downloaded copy exists but fails the SHA256 check
@@ -2491,6 +2700,44 @@ def box_notes(proc):
     return "\n".join(out)
 
 
+def win_box_fast_args(mb, root):
+    """(fast, ro_opt): API 2+ uses one shared container + best-effort tool folders (much faster, see mshbox README). Used by the commands AND by
+    the start-up warm-up: the container is only shared when both pass exactly the same folders."""
+    if getattr(mb, "API_VERSION", 1) < 2:
+        return False, None
+    try:
+        return True, mb.suggest_ro(os.environ.get("PATH", ""), list(cfg_settings().get("sandbox_ro") or []), root, os.path.expanduser("~"), mb.system_dirs(os.environ))
+    except (OSError, ValueError, TypeError, AttributeError):
+        log_debug()
+        return False, None
+
+
+def win_box_prewarm(cwd):
+    """At start-up: open the sandbox container in the background so the first command does not wait for it, and let it stay alive
+    settings.sandbox_keep seconds (default 300, 0 = off) after MshCode closes so starting again within that time reuses it.
+    A command typed while this still runs waits for it and shares the container."""
+    if os.name != "nt" or not win_box_for(cwd):
+        return
+    mb = _mshbox()
+    if mb is None or getattr(mb, "API_VERSION", 1) < 3:
+        return
+    try:
+        mb.KEEP_AFTER_EXIT = max(0, int(cfg_settings().get("sandbox_keep", 300)))
+    except (TypeError, ValueError):
+        mb.KEEP_AFTER_EXIT = 300
+    root = mb.norm_path(git_root(cwd) or cwd)
+    fast, ro_opt = win_box_fast_args(mb, root)
+    if not fast:
+        return
+
+    def work():
+        try:
+            mb.warm(cwd, [root], [], ro_opt)
+        except Exception:  # the command that needs the sandbox starts it again and shows the real error
+            log_debug()
+    threading.Thread(target=work, daemon=True, name="mshbox-warm").start()
+
+
 def win_box_popen(cmd, cwd, script, extra_env):
     mb = _mshbox()
     if mb is None:
@@ -2508,13 +2755,7 @@ def win_box_popen(cmd, cwd, script, extra_env):
         text = script or cmd
         argv = [comspec, "/d", "/s", "/c", text]
         raw = '"%s" /d /s /c "%s"' % (comspec, text)  # raw: cmd parses this itself, C-style escaping would break it
-    fast, ro_opt = getattr(mb, "API_VERSION", 1) >= 2, None  # API 2: one shared container + best-effort tool folders (much faster, see mshbox README)
-    if fast:
-        try:
-            ro_opt = mb.suggest_ro(os.environ.get("PATH", ""), list(cfg_settings().get("sandbox_ro") or []), root, os.path.expanduser("~"), mb.system_dirs(os.environ))
-        except (OSError, ValueError, TypeError, AttributeError):
-            log_debug()
-            fast = False
+    fast, ro_opt = win_box_fast_args(mb, root)
     try:
         proc = mb.launch(argv, cwd, rw=[root], ro=[] if fast else win_box_ro(mb, root), net=bool(cfg_settings().get("sandbox_net", True)), env=extra_env, merge_stderr=True, cmdline=raw,
                          **({"reuse": True, "ro_optional": ro_opt} if fast else {}))
@@ -3197,10 +3438,10 @@ def cmd_ask(cmd, cwd=None, stop=None, who=""):
         return ""
     can_remember = verdict != "ask" and not every and len(cmd) < CMDOK_MAX_LEN and bool(cmdok_chat_id())
     lines = (cmd if len(cmd) <= 800 else cmd[:800] + "\n... (+%d more characters)" % (len(cmd) - 800)).splitlines() or [cmd]
-    lines += ["", "in: " + cwd] + (["a safecmd rule asks about this command"] if verdict == "ask" else [])
+    lines += [DIM + "in " + short_path(cwd) + RESET] + ([DIM + "a safecmd rule asks about this command" + RESET] if verdict == "ask" else [])
     labels = ["Allow", "Always", "Deny"] if can_remember else ["Allow", "Deny"]
     if can_remember:
-        lines.append("Allow = this once.  Always = also run this exact command here without asking for the rest of this chat.")
+        lines.append(DIM + "Allow runs it once. Always runs this exact command here, without asking, for the rest of this chat." + RESET)
     r = choose("%s wants to run a command" % (who or "The AI"), lines, Menu(labels, sel=len(labels) - 1, horizontal=True), stop)
     if r is None or labels[r] == "Deny":
         return ("the user REFUSED to run this command (or could not be asked right now). Do not try the same thing another way: "
@@ -5542,14 +5783,14 @@ def fmt_usd(x):
 def price_label():
     c = STATE.chat
     sp = price_spent(c["id"]) if c else 0.0
-    return fmt_usd(sp) if sp or price_of(CFG["model"].get("model")) else "$-"
+    return fmt_usd(sp) if sp or price_of(CFG["model"].get("model")) else ""
 
 
 def info_line():
     """The dim status line under the input line:  42tk/s • 12% • $0.0345"""
     sp, cp = STATE.speed, ctx_percent(STATE.chat)
-    spd = "-" if not sp else "%d" % sp if sp >= 10 else "%.1f" % sp
-    return (" %s " % BUL).join(["%stk/s" % spd, "%d%%" % cp if cp is not None else "-%", price_label()] + ui_status_items())
+    spd = "%d" % sp if sp >= 10 else "%.1f" % sp
+    return (" %s " % BUL).join([x for x in ["%stk/s" % spd if sp else "", "%d%%" % cp if cp is not None else "", price_label()] + ui_status_items() if x])
 
 
 def idle_footer_show():
@@ -6828,6 +7069,8 @@ class Live:
 
     def paste_image(self):
         """The [Image N] marker of the clipboard image just attached ('' = there is none)."""
+        if clipboard_kind() in ("text", "none"):  # no image there: no note, no PowerShell
+            return ""
         self.buf += IMG_NOTE
         self._draw()
         im = clipboard_image()
@@ -7010,6 +7253,8 @@ class Keys:
                         if msvcrt.kbhit():
                             return self._win_key(nav)
                         time.sleep(0.01)
+                    if clipboard_kind() in ("text", "none"):  # text on the clipboard: the terminal is still sending it, this is no image paste
+                        return None
                     return "\x16"
             else:
                 self.v_held = False
@@ -7275,10 +7520,7 @@ def box_block(title, lines):
     r = ui_render("box", None, title, list(lines))
     if r is not None:
         return "".join(ui_clean(x) + RESET + "\n" for x in (r.split("\n") if isinstance(r, str) else [str(y) for y in r]))
-    wd = max(24, min(cols(), UI_LAYOUT["box_width"]))
-    head = Y_BOX_TL + " "
-    top = C_BOX + head + BOLD + C_BOX_TITLE + title + RESET + C_BOX + " " + Y_BOX_LINE * max(2, wd - vis_width(head + title) - 1) + RESET + "\n"
-    return "".join([top] + [C_BOX + Y_BOX_SIDE + RESET + " " + C_BOX_TEXT + ln + RESET + "\n" for ln in lines] + [C_BOX + Y_BOX_BL + Y_BOX_LINE * (wd - 1) + RESET + "\n"])
+    return frame_top(title) + "".join(frame_rows(ln, C_BOX_TEXT) for ln in lines) + frame_bottom()
 
 
 def choose(title, lines, m, stop=None, box=True):
@@ -7290,6 +7532,8 @@ def choose(title, lines, m, stop=None, box=True):
     elif threading.current_thread() is threading.main_thread():
         if box:
             write_raw(box_block(title, lines))
+        else:
+            gap()  # a menu with its own title row: one blank line after what is above it, like every other block
         if tty_ok():
             drive_menu(m)
         else:
@@ -8523,6 +8767,7 @@ def show_tool_call(name, a, err=None):
     r = ui_render("tool_call", name, name, a, err)  # an extension may draw it
     if r is not None:
         return ui_emit(r)
+    block("tool")
     if err:
         print_line(ERR + DOT + RESET + " " + BOLD + name + RESET + "  " + DIM + "(invalid call)" + RESET)
         return
@@ -8536,17 +8781,26 @@ def show_tool_call(name, a, err=None):
     else:
         shown = json.dumps(a, ensure_ascii=False)
     ls = shown.splitlines() or [""]
-    cw = UI_LAYOUT["call_width"]
-    print_line(C_TOOL + DOT + RESET + " " + C_TOOL_NAME + BOLD + name + RESET + "  " + ls[0][:cw] + (DIM + " ..." + RESET if len(ls) > 1 or len(ls[0]) > cw else ""))
+    head = vis_width(DOT + " " + name + "  ")
+    avail = max(10, min(UI_LAYOUT["call_width"], room() - head))
+    more = len(ls) > 1 or vis_width(ls[0]) > avail
+    print_line(C_TOOL + DOT + RESET + " " + C_TOOL_NAME + BOLD + name + RESET + "  " + (clip(ls[0], avail - 2) if more else ls[0]) + (DIM + " ..." + RESET if more and False else ""))
+
+
+def result_text(ln):
+    """One line of a tool result as shown: tabs become spaces, and a numbered line of a file read (number, tab, code) lines up in two columns."""
+    m = re.match(r"^\s*(\d+)\t(.*)$", ln)
+    return (m.group(1).rjust(4) + "  " + m.group(2).expandtabs(4)) if m else ln.expandtabs(4)
 
 
 def show_result(res, limit=10, err=None):
     err = is_err(res) if err is None else err
     ls = res.splitlines() or [""]
     for i, ln in enumerate(ls[:limit]):
-        print_line(("  " + RES + " " if i == 0 else "    ") + ln[:UI_LAYOUT["result_width"]], C_RESULT_ERR if err else C_RESULT)
+        lead = IND + RES + " " if i == 0 else IND * 2
+        print_line(lead + clip(result_text(ln), max(10, min(UI_LAYOUT["result_width"], room() - vis_width(lead)))), C_RESULT_ERR if err else C_RESULT)
     if len(ls) > limit:
-        print_line("    ... +%d lines" % (len(ls) - limit), DIM)
+        print_line(IND * 2 + "... +%d lines" % (len(ls) - limit), DIM)
 
 
 def show_diff(a):
@@ -8559,11 +8813,11 @@ def show_diff(a):
         for ch, col, key in ((Y_DIFF_DEL, C_DIFF_DEL, "old"), (Y_DIFF_ADD, C_DIFF_ADD, "new")):
             ls = str(a.get(key, "")).splitlines()
             for ln in ls[:nl]:
-                print_line("    %s %s" % (ch, ln[:nw]), col)
+                print_line(IND * 2 + "%s %s" % (ch, clip(ln.expandtabs(4), max(10, min(nw, room() - 6)))), col)
             if len(ls) > nl:
-                print_line("    %s ... +%d lines" % (ch, len(ls) - nl), C_DIFF_MORE)
+                print_line(IND * 2 + "%s ... +%d lines" % (ch, len(ls) - nl), C_DIFF_MORE)
     else:
-        print_line("    %s %d lines" % (Y_DIFF_ADD, len(split_lines(str(a.get("content", ""))))), C_DIFF_ADD)
+        print_line(IND * 2 + "%s %d lines" % (Y_DIFF_ADD, len(split_lines(str(a.get("content", ""))))), C_DIFF_ADD)
 
 
 # ------------------------------------------------------------------ real context + auto compaction
@@ -8884,7 +9138,9 @@ def _run_turn(chat, text, images, pre, api_text, info):
     if r is not None:
         ui_emit(r)
     else:
+        block("done")
         print_line("%s %s%s" % ("stopped" if STATE.stop.is_set() else "done", human(time.time() - t0), ", %d tool%s" % (steps, "" if steps == 1 else "s") if steps else ""), DIM)
+        print_line()
 
 
 # ------------------------------------------------------------------ / commands
@@ -9628,6 +9884,7 @@ def cmd_doctor(arg=""):
         extra = shlex.split(arg)
     except ValueError as e:
         return say_fail("cannot read the arguments: %s" % e)
+    gap()
     print_line("%s MshCode doctor" % DOT, BOLD)
     say_ok("python %s on %s" % (platform.python_version(), os_name()))
     if shutil.which("git"):
@@ -9648,7 +9905,7 @@ def cmd_doctor(arg=""):
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     t0, done, bad, total, line, in_prog, tail, last = time.time(), 0, 0, 0, "", False, [], 0.0
     verbose = "-v" in extra or "--verbose" in extra
-    print_line("running the self-tests (Ctrl+C stops)...", DIM)
+    print_line("  running the self-tests (Ctrl+C stops)...", DIM)
     try:
         proc = subprocess.Popen(cmd + ["test"] + extra, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=tempfile.gettempdir(), env=env,
                                 text=True, encoding="utf-8", errors="replace")
@@ -11587,7 +11844,9 @@ def safety_line():
         return "ok", "sandbox: %s, only the project folder is writable" % (os.path.basename(SANDBOX) if SANDBOX else "mshbox (AppContainer, alpha)")
     if not cfg_settings().get("ask_cmd", True):
         return "err", "NO SANDBOX, ask_cmd off: commands run without asking"
-    return "warn", "no sandbox: dangerous commands refused, the rest ask first"
+    hint = (" For isolation: sudo apt install firejail." if sys.platform.startswith("linux") else
+            " For isolation: mshbox.py or WSL + firejail." if os.name == "nt" else "")
+    return "warn", "no sandbox: every command asks first, and the safety check cannot catch everything." + hint
 
 
 BANNER_KEYS = "/ commands  ·  Ctrl+J new line  ·  Shift+Tab mode  ·  Esc twice stops" if UNI else "/ commands, Ctrl+J new line, Shift+Tab mode, Esc twice to stop"
@@ -11599,6 +11858,7 @@ def banner(chat):
     if r is not None:
         return ui_emit(r)
     m, room = CFG["model"], cols() - 4
+    block("head")
     subs = sub_models()
     has_model = bool(m.get("model"))
     model = (m.get("model") or "no model: type /login") + (", sub: " + ", ".join(subs) if subs else "")
@@ -11613,27 +11873,21 @@ def banner(chat):
         return
     kind, text = safety_line()
     sym, col = {"ok": (TICK, OK), "warn": (WARN_SYM, WARN), "err": (WARN_SYM, ERR), "info": (DOT, ACC)}[kind]
-    print_line("  %s %s" % (sym, clip(text, room - 2)), col)
-    print_line("  " + BANNER_KEYS, DIM)
+    say_wrapped(text, col, IND + sym + " ", IND * 2)
+    print_line(IND + BANNER_KEYS, DIM)
 
 
 def startup_warnings():
     """Things to know before typing, one line each: what is wrong and what to do about it. Empty list when all is well. Items are (kind, text)."""
     out = []
-    if not CFG["model"].get("model"):
-        out.append(("err", "no model is set: type /login (or /connect) before you send a message"))
     if not os.access(HOME, os.W_OK):
         out.append(("err", "data folder %s is not writable: chats, settings and undo history will NOT be saved" % short_path(HOME)))
     if os.name == "nt" and win_box_wanted() and _mshbox() is None:
         out.append(("err", "sandbox_win is on but mshbox is %s: commands will NOT run (install it, or set sandbox_win to false)"
                     % ("failing its SHA256 check" if _MSHBOX_BAD else "not installed")))
     elif STATE.perm == "default" and not boxed(STATE.cwd):
-        hint = (" For real isolation: sudo apt install firejail" if sys.platform.startswith("linux") else
-                " For real isolation: mshbox.py or WSL + firejail" if os.name == "nt" else "")
-        if cfg_settings().get("ask_cmd", True):
-            out.append(("warn", "the safety check is a blacklist and cannot catch every harmful command, so read each question before you allow it." + hint))
-        else:
-            out.append(("err", "nothing asks you before a command runs, only the basic safety check stands in the way." + hint))
+        if INCOGNITO:  # an incognito banner has no safety line, so the warning stands here; otherwise the banner already says it
+            out.append(("warn", safety_line()[1]))
     here = os.path.realpath(STATE.cwd)
     if here == os.path.realpath(os.path.expanduser("~")):
         out.append(("warn", "working folder is your home folder: the AI can read and change everything in it. Start MshCode inside a project folder instead"))
@@ -11676,6 +11930,7 @@ def activate(chat):
 
 def turn_chain(chat, text, images=None, pre="", api_text=None):
     """One message to the AI and everything that follows it (extension messages, what was queued), on the calling thread."""
+    _OUT["kind"] = "user"
     STATE.stop.clear()
     EXT["stopped"] = False
     cp0 = len(chat["checkpoints"])
@@ -12789,7 +13044,7 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
     def paste_image():
         """Ctrl+V (or a paste with no text) while the clipboard holds an image: attach it and show an [Image N] marker. True = done."""
         nonlocal cur
-        if not multi:
+        if not multi or clipboard_kind() in ("text", "none"):  # no image on the clipboard: no note, no PowerShell
             return False
         note = IMG_NOTE  # reading the clipboard takes a moment: show that something is happening
         buf[cur:cur] = list(note)
@@ -12849,6 +13104,13 @@ def edit_line(prompt, pre="", color=ACC, tag=True, getkey=None, info=False, menu
             elif cl >= top + nvis:
                 top = cl - nvis + 1
         more = "…" if UNI else "~"
+        if done:  # sent: the message stays on screen in full, broken at words, never scrolled sideways or cut
+            lead0 = (color + head + RESET) if COLOR else head
+            wrapped = []
+            for i, ln in enumerate(lines):
+                wrapped += wrap_ansi(ln, max(20, cols() - 1), lead0 if i == 0 else " " * hw, " " * hw) if ln.strip() else [lead0 if i == 0 else ""]
+            write_raw(("\033[%dA" % up if up else "") + "\r\033[J" + "\n\r".join(wrapped))
+            return
         rows, col = [], hw
         for i in range(top, top + nvis):
             lead = head if i == 0 else " " * hw  # the next lines line up under the first one
@@ -13124,6 +13386,8 @@ def main():
                 cfg_settings()["sandbox_win"] = True
                 save_cfg()
                 notes.append(("ok", "mshbox downloaded and verified; the Windows sandbox is on"))
+    if not INCOGNITO:
+        win_box_prewarm(STATE.cwd)
     clear_screen()
     banner(chat)
     note_waiting(chat)
@@ -13754,9 +14018,11 @@ def status_line(width=None):
         return None
     width, txt = width or max(1, cols() - 1), info_line()
     r = ui_render("status_line", None, txt, width)
-    if r is not None:
+    if r is not None:  # an extension draws its own line, with or without numbers
         r = r if isinstance(r, str) else (str(r[0]) if r else "")
         return ansi_clip(ui_clean(r), width) + RESET
+    if not txt:  # no speed, context or price yet: no line at all, not a row of dashes
+        return None
     return C_STATUS + ansi_clip(txt, width) + RESET
 
 
@@ -16203,6 +16469,33 @@ def run_tests(argv):
         def test_ctrl_i_is_tab_so_it_is_reserved(self):
             self.assertIsNone(parse_key("ctrl+i")[0])
             self.assertIsNone(parse_key("ctrl+j")[0])
+
+        def test_inline_code_padding_never_wraps_alone(self):
+            # the bug: the blank padding of an inline-code background was cut off from the code at a line end (a coloured blank at the end of a line,
+            # the rest at the start of the next one), and a space before the code was painted too
+            txt = md_inline("a" * 30 + " dấu `~~` rồi hết")
+            lines = [re.sub(r"\033\[[0-9;]*m", "", ln) for ln in wrap_ansi(txt, 34)]
+            self.assertEqual(lines, ["a" * 30 + " dấu", " ~~  rồi hết"])
+            self.assertFalse(any(PAD in ln for ln in lines))
+            out = wrap_ansi("x " + INLINE_BG + PAD + "mã" + PAD + N_BG + " y", 40)[0]
+            if INLINE_BG:
+                self.assertLess(out.index("x "), out.index(INLINE_BG))  # the space sits outside the colour
+
+        def test_clipboard_kind_never_guesses_off_windows(self):
+            if os.name != "nt":
+                self.assertIsNone(clipboard_kind())
+
+        def test_text_clipboard_is_not_an_image_paste(self):
+            # the bug: Ctrl+V with text on the clipboard flashed "[reading image...]" and ran PowerShell
+            global clipboard_image, clipboard_kind
+            calls, old_img, old_kind = [], clipboard_image, clipboard_kind
+            clipboard_image = lambda: calls.append(1)
+            clipboard_kind = lambda: "text"
+            try:
+                self.assertEqual(Live.paste_image(type("X", (), {"buf": "", "_draw": lambda s: None})()), "")
+            finally:
+                clipboard_image, clipboard_kind = old_img, old_kind
+            self.assertEqual(calls, [], "clipboard with text must not start the image read")
 
         def test_paste_text_normalises(self):
             p = paste_text("a\r\nb\rc\td\x07")
