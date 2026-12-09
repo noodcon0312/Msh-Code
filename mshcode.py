@@ -314,12 +314,13 @@ def field(label, cur=""):
 
 # ------------------------------------------------------------------ configuration
 DEFAULT_CFG = {
-    "model": {"base_url": "https://api.openai.com/v1", "model": "", "api_key": "", "max_tokens": 4096,
+    "model": {"base_url": "", "model": "", "api_key": "", "max_tokens": None,
               "temperature": None, "top_p": None, "top_k": None, "effort": None, "tool_mode": "auto", "sub": False, "context": None},
     "skills": {}, "memory": {}, "mcp": {}, "current_chat": None,
     "text_models": [],   # models/servers without function calling
     "models": {},        # saved models: name -> config
     "search_engines": ["bing", "brave", "mojeek", "yahoo", "ddg"],  # fallback order for web search
+    "theme": {},         # /theme: {"bg", "text", "selected", "error", "success", "warning"} -> "#rrggbb"; a missing key = the terminal's / MshCode's own color
     "settings": {"max_steps": 40, "sub_max_steps": 14, "show_think": True, "auto_compact": True, "ask_cmd": True, "cmd_readonly_extra": [], "skill_pack": True, "freeze_system": True, "keys": {"think": "", "bg": "", "effort": ""}},
 }
 
@@ -397,7 +398,7 @@ class State:
     prefill = ""
     snap_warned = False
     preview_shown = False  # incognito: the two start lines were printed
-    perm = "default"               # permission mode: ro | default | all (Shift+Tab cycles; not saved between runs)
+    perm = "default"               # permission mode: read | ask | default | all (Shift+Tab cycles; not saved between runs)
     show_think = None              # None = follow settings; shortcut toggles temporarily within the session
 
 
@@ -644,11 +645,12 @@ SUB_TOOLS = [
 
 
 # ------------------------------------------------------------------ permission modes (Shift+Tab), step limits, shortcuts
-PERMS = ("ro", "default", "all")
-PERM_LABEL = {"ro": "read only", "default": "default", "all": "all permission"}
-PERM_INFO = {"ro": "main AI only has read tools (file read, history, search, skill, memory list); no commands, no write/edit/delete",
-             "default": "as usual",
-             "all": "no confirmation boxes, no sandbox and no step limit for the main AI + Sub-Agents"}
+PERMS = ("read", "ask", "default", "all")
+PERM_LABEL = {"read": "read", "ask": "ask", "default": "default", "all": "all"}
+PERM_INFO = {"read": "read-only tools",
+             "ask": "every tool asks you",
+             "default": "blocks dangerous commands (recommended)",
+             "all": "no asking, no sandbox"}
 RO_NAMES = ("file", "history", "search", "skill", "memory")
 RO_TOOLS = [
     tool_def("file", "Read text files (READ ONLY mode): with line numbers; offset/limit for long files (default 2000 lines from line 1).",
@@ -798,13 +800,18 @@ def show_think():
     return bool(cfg_settings().get("show_think", True)) if STATE.show_think is None else STATE.show_think
 
 
+def perm_unboxed():
+    """all and ask run without any sandbox: all because nothing is asked, ask because the user approves every single call."""
+    return STATE.perm in ("all", "ask")
+
+
 def perm_tag():
     return "" if STATE.perm == "default" else "[%s] " % PERM_LABEL[STATE.perm]
 
 
 def set_perm(mode):
     old, STATE.perm = STATE.perm, mode
-    print_line("%s permission mode: %s (%s)" % (DOT, PERM_LABEL[mode], PERM_INFO[mode]), ERR if mode == "all" else ACC if mode == "ro" else DIM)
+    print_line("%s permission mode: %s (%s)" % (DOT, PERM_LABEL[mode], PERM_INFO[mode]), ERR if mode == "all" else ACC if mode in ("read", "ask") else DIM)
     if old != mode:
         ext_py_emit("mode_change", old, mode)
 
@@ -814,12 +821,41 @@ def cycle_perm():
 
 
 def perm_note():
-    if STATE.perm == "ro":
+    if STATE.perm == "ask":
+        return ("\n\nCURRENT MODE: ASK. The user approves every tool call (and every command) in a box before it runs. "
+                "Do not repeat a call the user denied; plan the work so that each call is worth a question.")
+    if STATE.perm == "read":
         return ("\n\nCURRENT MODE: READ ONLY. The user has locked all write operations: only file (action=read), history, search, skill, memory (list) remain. "
                 "Do not run commands, create/edit/delete files, or use sub/mcp/request/bg. If those are needed, tell the user to press Shift+Tab to change mode.")
     if STATE.perm == "all":
         return ("\n\nCURRENT MODE: ALL PERMISSION. The user has allowed everything: no confirmation boxes and no step limit. "
                 "Still do only what the user asked, and be careful with irreversible operations.")
+    return ""
+
+
+ASK_OWN_BOX = ("cmd", "request")  # these ask by themselves (cmd_ask, the install / delete boxes), so ask mode does not ask twice
+
+
+def ask_summary(name, a):
+    """The lines of the box that ask mode shows for one tool call: what the tool is asked to do, in a few short lines."""
+    lines = []
+    for k, v in (a or {}).items():
+        v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        v = v.replace("\n", " " + NL + " ")
+        lines.append("%s: %s" % (k, v if len(v) <= 160 else v[:160] + "... (+%d characters)" % (len(v) - 160)))
+        if len(lines) >= 8:
+            lines.append("...")
+            break
+    return lines or ["(no arguments)"]
+
+
+def ask_tool(name, a, who="", stop=None):
+    """ASK mode: '' = the user allowed this call, else the message for the AI. The caller has already handled cmd and request."""
+    if name in ASK_OWN_BOX:
+        return ""
+    if not confirm("%s wants to use the %s tool" % (who or "The AI", name), ask_summary(name, a), stop or STATE.stop):
+        return ("the user REFUSED this %s call (or could not be asked right now). Do not repeat it: say what you wanted to do and why, "
+                "or choose another way." % name)
     return ""
 
 
@@ -910,7 +946,7 @@ def run_shortcut(name):
         nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else None
         CFG["model"]["effort"] = nxt
         save_cfg()
-        print_line("%s Switched effort to %s" % (DOT, nxt or "not set"), DIM)
+        print_line("%s Switched effort to %s" % (DOT, nxt or "none"), DIM)
     return True
 
 
@@ -927,7 +963,7 @@ def sub_tool_def():
 
 
 def main_tools():
-    if STATE.perm == "ro":
+    if STATE.perm == "read":
         return ext_py_decorate(RO_TOOLS + ext_py_tools("main", readonly=True), "main")
     return stable_tools()
 
@@ -1135,7 +1171,7 @@ def migrate_sub():
         for v in [cur] + [v for v in (CFG.get("models") or {}).values() if model_key(v) == model_key(cur)]:
             v["sub"] = True
         save_cfg()
-        print_line("sub is now set per model: %s has it on (change it in /sub)" % (cur.get("model") or "(not set)"), DIM)
+        print_line("sub is now set per model: %s has it on (change it in /sub)" % (cur.get("model") or "(none)"), DIM)
 
 
 ENV_OS = []  # the OS text, worked out once per run
@@ -2402,7 +2438,7 @@ def mshbox_download():
 
 
 def win_box_wanted():
-    return os.name == "nt" and STATE.perm != "all" and bool(cfg_settings().get("sandbox_win"))
+    return os.name == "nt" and not perm_unboxed() and bool(cfg_settings().get("sandbox_win"))
 
 
 def win_box_active():
@@ -2695,7 +2731,7 @@ def mac_profile(rw, hidden, net):
 
 
 def sandbox_args(cwd):
-    if not SANDBOX or STATE.perm == "all" or getattr(_BOX, "off", False):
+    if not SANDBOX or perm_unboxed() or getattr(_BOX, "off", False):
         return []
     home = os.path.realpath(os.path.expanduser("~"))
     root = os.path.realpath(git_root(cwd) or cwd)
@@ -3153,12 +3189,13 @@ def cmd_ask(cmd, cwd=None, stop=None, who=""):
     """'' = run it now (read-only, remembered with Always in this chat, or the user just allowed it); else the message that goes back to the AI.
     Under 300 characters: Allow / Always / Deny (only Always is remembered). 300 or more: Allow / Deny, nothing is remembered."""
     cwd = cwd or STATE.cwd
+    every = STATE.perm == "ask"  # ask mode: every command asks, even a read-only or a safe one, and Always does not exist
     verdict = safecmd_verdict(cmd, cwd)  # safecmd.json(l) and before_cmd hooks of the extensions that are on
-    if verdict == "safe":
+    if verdict == "safe" and not every:
         return ""
-    if verdict != "ask" and (not ask_active(cwd) or readonly_ok(cmd) or cmdok_has(cmd, cwd)):
+    if verdict != "ask" and not every and (not ask_active(cwd) or readonly_ok(cmd) or cmdok_has(cmd, cwd)):
         return ""
-    can_remember = verdict != "ask" and len(cmd) < CMDOK_MAX_LEN and bool(cmdok_chat_id())
+    can_remember = verdict != "ask" and not every and len(cmd) < CMDOK_MAX_LEN and bool(cmdok_chat_id())
     lines = (cmd if len(cmd) <= 800 else cmd[:800] + "\n... (+%d more characters)" % (len(cmd) - 800)).splitlines() or [cmd]
     lines += ["", "in: " + cwd] + (["a safecmd rule asks about this command"] if verdict == "ask" else [])
     labels = ["Allow", "Always", "Deny"] if can_remember else ["Allow", "Deny"]
@@ -5181,8 +5218,12 @@ def exec_tool(name, a):
 
 def exec_tool_core(name, a):
     try:
-        if STATE.perm == "ro":
+        if STATE.perm == "read":
             bad = perm_block(name, a)
+            if bad:
+                return bad
+        if STATE.perm == "ask":
+            bad = ask_tool(name, a)
             if bad:
                 return bad
         if name == "cmd":
@@ -5968,6 +6009,8 @@ def _chat_stream_once(messages, system, printer=None, mode="native", tools=None,
     price_guard()
     if not m.get("model"):
         raise ApiError("no model set. Use /login or /connect")
+    if not (m.get("base_url") or m.get("auth")):
+        raise ApiError("no base url set. Use /connect")
     url = (m.get("base_url") or "").rstrip("/")
     url += "" if url.endswith("/chat/completions") else "/chat/completions"
     kind, fell_back, base0 = api_kind(m), False, (m.get("base_url") or "").rstrip("/")
@@ -7259,10 +7302,10 @@ def choose(title, lines, m, stop=None, box=True):
 
 
 def ask_pick(label, cur, options, allow_unset=False):
-    """Pick one value from a short list with the arrows. Esc keeps the current value; '(not set)' (when allowed) returns None."""
-    items = list(options) + (["(not set)"] if allow_unset else []) + ["Back"]
+    """Pick one value from a short list with the arrows. Esc keeps the current value; '(none)' (when allowed) returns None."""
+    items = list(options) + (["(none)"] if allow_unset else []) + ["Back"]
     sel = options.index(cur) if cur in options else len(options) if allow_unset else 0
-    r = choose("", [], Menu(items, sel=sel, title="%s [now: %s]" % (label, cur if cur not in (None, "") else "not set")), box=False)
+    r = choose("", [], Menu(items, sel=sel, title="%s [now: %s]" % (label, cur if cur not in (None, "") else "none")), box=False)
     if r is None or r == len(items) - 1:
         return cur
     return options[r] if r < len(options) else None
@@ -7677,7 +7720,7 @@ def request_sub_mcp(who, names, reason, task=""):
         if len(valid) < len(names) else []
     if not valid:
         return [], "\n".join(msg)
-    if STATE.perm == "ro":
+    if STATE.perm == "read":
         return [], "READ ONLY mode: MCP is not enabled for the Sub-Agent."
     if STATE.perm == "all":
         granted = valid
@@ -7706,8 +7749,12 @@ def sub_exec_core(name, a, job):
         if name == "sub":  # a Sub-Agent cannot create Sub-Agents: it does not call itself
             return "A Sub-Agent has no sub tool: it cannot create other Sub-Agents. Do the assigned work yourself, or state clearly what you need in your result."
         et = ext_py_tool(name, "sub")  # a tool made by a Python extension
-        if STATE.perm == "ro" and (name in ("cmd", "write", "mcp") or (et and not et["readonly"])):
+        if STATE.perm == "read" and (name in ("cmd", "write", "mcp") or (et and not et["readonly"])):
             return "READ ONLY mode: %s is disabled. Only read, skill, memory, history, search remain." % name
+        if STATE.perm == "ask":
+            bad = ask_tool(name, a, "Sub-Agent %s" % job.id, job.ctl.stop)
+            if bad:
+                return bad
         if et:
             return ext_py_tool_run(et, a)
         if name == "mcp":
@@ -7724,11 +7771,11 @@ def sub_exec_core(name, a, job):
             deny = guard_deny(text, job.cwd)
             if deny:
                 return deny
-            if ask_active(job.cwd):
+            if ask_active(job.cwd) or STATE.perm == "ask":
                 deny = sub_cmd_permission(text, job)  # Fast AI approves the safe ones; the rest asks the user
                 if deny:
                     return deny
-            elif len(text) > SUB_CMD_ASK:  # unusually long command: let the user see it before running
+            elif STATE.perm != "ask" and len(text) > SUB_CMD_ASK:  # unusually long command: let the user see it before running
                 shown = text[:600] + ("\n... (+%d more characters)" % (len(text) - 600) if len(text) > 600 else "")
                 if not confirm("Sub-Agent %s: command of %d characters" % (job.id, len(text)), shown.splitlines(), job.ctl.stop):
                     return "the user REFUSED to run this long command (or could not be asked right now). Use a shorter way or state clearly what you need."
@@ -8442,7 +8489,7 @@ def fastai_allows_cmd(text, job):
 
 def sub_cmd_permission(text, job):
     """'' = the Sub-Agent may run the command, else the message for it. Fast AI approves what is safe; the rest (and every doubt) asks the user."""
-    if fastai_model() and not readonly_ok(text) and not cmdok_has(text, job.cwd) and fastai_allows_cmd(text, job):
+    if STATE.perm != "ask" and fastai_model() and not readonly_ok(text) and not cmdok_has(text, job.cwd) and fastai_allows_cmd(text, job):
         return ""
     return cmd_ask(text, job.cwd, job.ctl.stop, "Sub-Agent %s" % job.id)
 
@@ -8629,7 +8676,7 @@ PAR_WIDTH = 8
 
 def ro_call(c, names=("search", "history"), file_name="file"):
     """Read-only calls (change nothing on the machine): file read, search, history."""
-    if c.get("error"):
+    if c.get("error") or STATE.perm == "ask":  # in ask mode the boxes come one after the other
         return False
     try:
         a = json.loads(c["arguments"])
@@ -8845,7 +8892,7 @@ def ask(label, cur, cast=str, mask=False, choices=None, hint=None):
     if hint:
         print_line("  " + hint, DIM)
     if mask:  # a secret is never shown or pre-filled: type a new one, Enter keeps the old one
-        shown = "not set" if cur in (None, "") else str(cur)[:4] + "..." + str(cur)[-4:] if len(str(cur)) > 10 else "***"
+        shown = "none" if cur in (None, "") else str(cur)[:4] + "..." + str(cur)[-4:] if len(str(cur)) > 10 else "***"
         s = field("%s [%s]" % (label, shown)).strip()
     else:
         s = field(label, cur).strip()
@@ -8866,14 +8913,14 @@ def ask(label, cur, cast=str, mask=False, choices=None, hint=None):
 
 
 MODEL_FIELDS = [  # (label, key, kind, hint)
-    ("base url", "base_url", "text", "Enter edits, empty = not set"),
-    ("model", "model", "text", "Enter edits, empty = not set"),
+    ("base url", "base_url", "text", "Enter edits, empty = none"),
+    ("model", "model", "text", "Enter edits, empty = none"),
     ("api key", "api_key", "secret", "Enter types a key, or env:NAME to read it from an environment variable (empty = keep, - = remove)"),
-    ("max token", "max_tokens", "int", "Enter edits, empty = not set"),
+    ("max token", "max_tokens", "int", "Enter edits, empty = none"),
     ("context window", "context", "int", "tokens, 0 = no auto-compaction, empty = auto-detect from the server"),
-    ("temp", "temperature", "float", "Enter edits, empty = not set"),
-    ("top p", "top_p", "float", "Enter edits, empty = not set"),
-    ("top k", "top_k", "int", "Enter edits, empty = not set"),
+    ("temp", "temperature", "float", "Enter edits, empty = none"),
+    ("top p", "top_p", "float", "Enter edits, empty = none"),
+    ("top k", "top_k", "int", "Enter edits, empty = none"),
     ("effort", "effort", ["low", "medium", "high", "xhigh", None], "Enter switches the value"),
     ("tool mode", "tool_mode", ["auto", "native", "text"], "Enter switches the value"),
 ]
@@ -8882,7 +8929,7 @@ MODEL_FIELDS = [  # (label, key, kind, hint)
 def model_value(m, key, kind):
     v = m.get("tool_mode", "auto") if key == "tool_mode" else m.get(key)
     if v in (None, ""):
-        return ("(from environment)" if resolve_key(m) else "(not set)") if kind == "secret" else "(not set)"
+        return ("(from environment)" if resolve_key(m) else "(none)") if kind == "secret" else "(none)"
     if kind == "secret":
         if str(v).lower().startswith("env:"):  # a reference, not a secret: show it, and whether the variable is set
             return "%s (%s)" % (v, "set" if resolve_secret(v) else "NOT SET in the environment")
@@ -8990,7 +9037,7 @@ def manage_form(title, store_name, kind, name=None):
     def show(k, kd):
         v = d[k]
         if not v:
-            return "(not set)"
+            return "(none)"
         if kd == "secret":
             return v[:4] + "..." + v[-4:] if len(v) > 10 else "***"
         return v.replace("\n", NL) if kind == "text" and k == "value" else v
@@ -9170,7 +9217,7 @@ def cmd_fastai(arg=""):
     sel = 0
     while True:
         saved = fastai_saved()
-        rows = [("on/off", "on" if fastai_on() else "off"), ("model", saved[0] if saved else "(not set)")]
+        rows = [("on/off", "on" if fastai_on() else "off"), ("model", saved[0] if saved else "(none)")]
         wd = max(len(k) for k, _ in rows)
         m = Menu(["%-*s  %s" % (wd, k, v) for k, v in rows] + ["Back"], sel=sel, title="Fast AI", hint="%s move, Enter changes, Esc back" % ARR_UD)
         r = choose("", [], m, box=False)
@@ -11057,14 +11104,15 @@ HELP = [("/connect", "add, edit or delete models by hand"),
         ("/extension", "turn extensions on or off, or write one"),
         ("/goal", "pursue a goal until it is done"),
         ("/setting", "change steps, think and shortcuts"),
+        ("/theme", "change background and text colors quickly"),
         ("/key", "show shortcuts"),
         ("/cd", "choose the folder the AI works in"),
-        ("/mode", "show or change the permission mode"),
+        ("/permission", "read only, ask, default or all permission"),
         ("/clear", "clear the screen"),
         ("/exit", "exit")]
 
 
-# ------------------------------------------------------------------ /setting, /key, /mode
+# ------------------------------------------------------------------ /setting, /key, /permission
 SETTING_TABS = [
     ("General", [("main AI max steps", "int", "max_steps"), ("Sub-Agent max steps", "int", "sub_max_steps"), ("always show think", "bool", "show_think"), ("auto compact (90% context)", "bool", "auto_compact"), ("preload all skills (model ≥ 256k context)", "bool", "skill_pack"), ("freeze system prompt (changes announced only via <system>Change)", "bool", "freeze_system")]),
     ("Controls", [("shortcuts", "menu", "keys")]),
@@ -11301,7 +11349,7 @@ def cmd_cd(chat, arg=""):
             CFG["work_dir"] = d  # the next start opens here
             save_cfg()
     notes = []
-    if os.name == "nt" and STATE.perm != "all" and not win_box_wanted() and not _MSHBOX_BAD and not box_root_is_home(d):  # offer the Windows sandbox for this folder
+    if os.name == "nt" and not perm_unboxed() and not win_box_wanted() and not _MSHBOX_BAD and not box_root_is_home(d):  # offer the Windows sandbox for this folder
         if _mshbox() is None:
             if confirm("Download mshbox (Windows sandbox)?", ["from: " + MSHBOX_URL, "saved to: " + mshbox_file(), "yes = download it AND turn the sandbox on for %s" % short_path(d)]):
                 err = mshbox_download()
@@ -11316,14 +11364,150 @@ def cmd_cd(chat, arg=""):
     refresh_screen(chat, notes)  # a fresh start in the new folder
 
 
-def cmd_mode(arg):
-    alias = {"1": "ro", "ro": "ro", "read": "ro", "readonly": "ro", "read-only": "ro", "2": "default", "default": "default",
-             "3": "all", "all": "all"}
+THEME_SLOTS = (("bg", "background"), ("text", "text"), ("selected", "selected"), ("error", "error"), ("success", "success"), ("warning", "warning"))
+THEME_ALIAS = {"bg": "bg", "background": "bg", "text": "text", "fg": "text", "selected": "selected", "select": "selected", "sel": "selected",
+               "error": "error", "err": "error", "success": "success", "ok": "success", "warning": "warning", "warn": "warning"}
+THEME_NAMED = (("red", "#ff5555"), ("orange", "#ffa657"), ("yellow", "#f1e05a"), ("green", "#50fa7b"), ("cyan", "#56d4dd"), ("blue", "#61afef"),
+               ("purple", "#c678dd"), ("pink", "#ff79c6"), ("white", "#ffffff"), ("gray", "#9a9a9a"), ("black", "#000000"),
+               ("navy", "#0d1b2a"), ("charcoal", "#1e1e1e"), ("cream", "#fdf6e3"))
+THEME_OSC = {"text": 10, "bg": 11}  # xterm: OSC 10 = default text color, OSC 11 = default background; OSC 110 / 111 put them back
+_TERM_SET = set()  # which of the two this run has changed in the terminal, so they are put back
+
+
+def theme_parse(s):
+    """A color the user typed -> '#rrggbb'; default / reset / none -> ''; anything else -> None. Accepts #rgb, #rrggbb, rrggbb and the names of THEME_NAMED."""
+    t = str(s).strip().lower()
+    if t in ("default", "reset", "none", "off"):
+        return ""
+    if t in dict(THEME_NAMED):
+        return dict(THEME_NAMED)[t]
+    m = re.fullmatch(r"#([0-9a-f]{3}|[0-9a-f]{6})|([0-9a-f]{6})", t)
+    if not m:
+        return None
+    h = m.group(1) or m.group(2)
+    return "#" + ("".join(c * 2 for c in h) if len(h) == 3 else h)
+
+
+def theme_terminal_apply():
+    """Background and normal text are the terminal's own default colors, so they are changed in the terminal (OSC 10 / 11) and put back when
+    MshCode exits. A terminal that ignores these codes shows no change. Nothing is written when the output is not a terminal or NO_COLOR is set."""
+    if not (COLOR and sys.stdout.isatty()):
+        return
+    user, out = theme_user(), ""
+    for key, osc in THEME_OSC.items():
+        h = user.get(key)
+        if h:
+            out += "\033]%d;rgb:%s/%s/%s\033\\" % (osc, h[1:3], h[3:5], h[5:7])
+            _TERM_SET.add(key)
+        elif key in _TERM_SET:
+            out += "\033]%d\033\\" % (100 + osc)
+            _TERM_SET.discard(key)
+    if out:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+
+
+def theme_terminal_restore():
+    if _TERM_SET and COLOR and sys.stdout.isatty():
+        sys.stdout.write("".join("\033]%d\033\\" % (100 + THEME_OSC[k]) for k in sorted(_TERM_SET)))
+        sys.stdout.flush()
+        _TERM_SET.clear()
+
+
+def theme_preview():
+    print_line("  text   " + C_MENU_SEL + PROMPT + " selected" + RESET + "   " + ERR + CROSS + " error" + RESET + "   " + OK + TICK + " success" + RESET
+               + "   " + WARN + WARN_SYM + " warning" + RESET)
+
+
+def theme_set(key, hexc):
+    th = CFG.setdefault("theme", {})
+    if hexc:
+        th[key] = hexc
+    else:
+        th.pop(key, None)
+    save_cfg()
+    ui_theme_rebuild()
+    theme_terminal_apply()
+    label = dict(THEME_SLOTS)[key]
+    say_ok("%s color: %s" % (label, hexc or "default"))
+    theme_preview()
+    if key in THEME_OSC and hexc:
+        print_line("  background and text change the terminal's own colors; a terminal that ignores that (some built-in IDE terminals) shows no change", DIM)
+
+
+def theme_pick(key):
+    """The color menu for one slot: names with their hex value, a typed value, or back to the default."""
+    cur = theme_user().get(key, "")
+    rows = ["%-9s %s" % (n, h) for n, h in THEME_NAMED] + ["Type a color...", "Default", "Back"]
+    sel = next((i for i, (_, h) in enumerate(THEME_NAMED) if h == cur), len(THEME_NAMED) if cur else len(THEME_NAMED) + 1)
+    r = choose("", [], Menu(rows, sel=sel, height=12, title="%s color [now: %s]" % (dict(THEME_SLOTS)[key], cur or "default")), box=False)
+    if r is None or r == len(rows) - 1:
+        return
+    if r < len(THEME_NAMED):
+        hexc = THEME_NAMED[r][1]
+    elif r == len(THEME_NAMED):
+        t = ask_text("Type a color", ["#rrggbb, #rgb or a name (red, blue, cream...). Empty = cancel."], "color> ")
+        if not t or not t.strip():
+            return
+        hexc = theme_parse(t)
+        if hexc is None:
+            say_fail("not a color: %s (use #rrggbb, #rgb or a name: %s)" % (t.strip(), ", ".join(n for n, _ in THEME_NAMED)))
+            return
+    else:
+        hexc = ""
+    theme_set(key, hexc)
+
+
+def theme_reset():
+    CFG["theme"] = {}
+    save_cfg()
+    ui_theme_rebuild()
+    theme_terminal_apply()
+    say_ok("colors are back to the default")
+    theme_preview()
+
+
+def cmd_theme(arg):
+    words = arg.split()
+    if words and words[0].lower() in ("reset", "default"):
+        theme_reset()
+        return
+    if words:
+        key = THEME_ALIAS.get(words[0].lower())
+        if key is None:
+            say_fail("unknown color '%s': use %s, or reset" % (words[0], ", ".join(THEME_ALIAS)))
+            return
+        if len(words) == 1:
+            theme_pick(key)
+            return
+        hexc = theme_parse(words[1])
+        if hexc is None:
+            say_fail("not a color: %s (use #rrggbb, #rgb or a name: %s)" % (words[1], ", ".join(n for n, _ in THEME_NAMED)))
+            return
+        theme_set(key, hexc)
+        return
+    sel = 0
+    while True:
+        cur = theme_user()
+        rows = ["%-11s %s" % (label, cur.get(k) or "default") for k, label in THEME_SLOTS] + ["Reset all", "Back"]
+        r = choose("", [], Menu(rows, sel=sel, title="Colors (saved in config.json)"), box=False)
+        if r is None or r == len(rows) - 1:
+            return
+        sel = r
+        if r == len(THEME_SLOTS):
+            theme_reset()
+        else:
+            theme_pick(THEME_SLOTS[r][0])
+
+
+def cmd_permission(arg):
+    alias = {"1": "read", "read": "read", "ro": "read", "readonly": "read", "read-only": "read", "2": "ask", "ask": "ask",
+             "3": "default", "default": "default", "4": "all", "all": "all"}
     a = arg.strip().lower()
     if a in alias:
         set_perm(alias[a])
         return
-    labels = ["%-15s %s%s" % (PERM_LABEL[m], PERM_INFO[m], "   <- in use" if m == STATE.perm else "") for m in PERMS]
+    labels = ["%-8s %s%s" % (PERM_LABEL[m], PERM_INFO[m], "   <- in use" if m == STATE.perm else "") for m in PERMS]
     r = choose("", [], Menu(labels + ["Back"], sel=PERMS.index(STATE.perm), title="Permission mode, Shift+Tab cycles it too"), box=False)
     if r is not None and r < len(PERMS):
         set_perm(PERMS[r])
@@ -11393,8 +11577,10 @@ def safety_line():
     """(kind, text) for the banner: what a command can do right now. kind is ok | warn | err | info, which picks the symbol and the colour."""
     if STATE.perm == "all":
         return "err", "ALL PERMISSION: no sandbox, no questions, no step limit"
-    if STATE.perm == "ro":
+    if STATE.perm == "read":
         return "info", "READ ONLY: no commands, no file changes"
+    if STATE.perm == "ask":
+        return "info", "ASK: every tool call asks you first, no sandbox"
     if os.name == "nt" and win_box_wanted() and _mshbox() is None:
         return "err", "sandbox_win is on but mshbox is missing: commands will NOT run"
     if boxed(STATE.cwd):
@@ -12511,8 +12697,13 @@ def slash_args(cmd, before):
             return [(x, "") for x in sorted(os.listdir(STATE.cwd), key=str.lower) if " " not in x and not x.startswith(".") and os.path.isdir(os.path.join(STATE.cwd, x))]
         except OSError:
             return []
-    elif cmd == "/mode" and n == 0:
-        return [(m, PERM_LABEL[m]) for m in PERMS]
+    elif cmd == "/permission" and n == 0:
+        return [(m, PERM_INFO[m]) for m in PERMS]
+    elif cmd == "/theme":
+        if n == 0:
+            return [(k, "the %s color" % label) for k, label in THEME_SLOTS] + [("reset", "back to the default colors")]
+        if n == 1 and THEME_ALIAS.get(last):
+            return [(name, hexc) for name, hexc in THEME_NAMED] + [("default", "the default color")]
     elif cmd == "/history" and n == 0:
         return [("all", "the whole chat, including the compacted part")]
     elif cmd == "/diff" and n == 0:
@@ -12556,7 +12747,7 @@ def slash_rows(items, sel, off):
             while d and vis_width(d) > max(0, space - 1):
                 d = d[:-1]
             d += "…" if space > 1 else ""
-        rows.append(("  " + ACC + PROMPT + " " + BOLD + label + RESET + ACC + d + RESET) if i == sel else ("    " + label + DIM + d + RESET))
+        rows.append(("  " + C_MENU_SEL + PROMPT + " " + BOLD + label + RESET + C_MENU_SEL + d + RESET) if i == sel else ("    " + label + DIM + d + RESET))
     return rows
 
 
@@ -12885,7 +13076,7 @@ def setup_readline():
     if not libedit:  # GNU readline
         try:
             readline.parse_and_bind(r'"\C-i": ""')  # Tab does nothing (Python by default binds Tab = insert a tab character in the line)
-            readline.parse_and_bind(r'"\e[Z": "\C-v\x1d\C-m"')  # Shift+Tab switches permission mode; elsewhere use /mode
+            readline.parse_and_bind(r'"\e[Z": "\C-v\x1d\C-m"')  # Shift+Tab switches permission mode; elsewhere use /permission
         except IO_ERR + (RuntimeError,):
             log_debug()
 
@@ -12906,6 +13097,8 @@ def main():
     if INCOGNITO:
         atexit.register(lambda: None if os.environ.get("MSH_INCOGNITO_KEEP") else shutil.rmtree(HOME, ignore_errors=True))  # registered after the line above, so it runs after it: nothing is left behind
     atexit.register(SHUTDOWN.set)  # runs first: AI threads still working must not clear their "unfinished" mark while MshCode closes
+    theme_terminal_apply()  # background and text color chosen with /theme
+    atexit.register(theme_terminal_restore)
     purge_old_journals()
     purge_old_shadow()
     sweep_bats()
@@ -12920,7 +13113,7 @@ def main():
             STATE.cwd = d
     RESUME["ids"] = [] if INCOGNITO else unfinished_chats()
     notes = []  # lines shown under the banner: (ok | warn | err, text). The download question comes first, because clear_screen would wipe it
-    if os.name == "nt" and not INCOGNITO and _mshbox() is None and not _MSHBOX_BAD and STATE.perm != "all":  # no mshbox yet: ask on every start until it is installed
+    if os.name == "nt" and not INCOGNITO and _mshbox() is None and not _MSHBOX_BAD and not perm_unboxed():  # no mshbox yet: ask on every start until it is installed
         if confirm("Download mshbox (Windows sandbox)?", [
                 "from: " + MSHBOX_URL, "pinned commit " + MSHBOX_COMMIT[:12] + ", SHA256 " + MSHBOX_SHA256[:16] + "... (checked before saving, and before every load)",
                 "saved to: " + mshbox_file(), "yes = download it AND turn the sandbox on (settings.sandbox_win); no = keep running commands without a sandbox"]):
@@ -13056,8 +13249,10 @@ def main():
                 cmd_export(chat, arg)
             elif cmd == "/import":
                 cmd_import(chat, arg)
-            elif cmd == "/mode":
-                cmd_mode(arg)
+            elif cmd == "/permission":
+                cmd_permission(arg)
+            elif cmd == "/theme":
+                cmd_theme(arg)
             elif cmd == "/cd":
                 cmd_cd(chat, arg)
             elif cmd == "/extension":
@@ -13378,6 +13573,13 @@ def ui_screen_rows(tw, th, tail=None):
 THEME_COLORS = ("ACC", "OK", "ERR", "CODE", "WARN", "DIM")
 THEME_SYMBOLS = ("PROMPT", "DOT", "RES", "BAR", "HR", "BUL", "QUO", "TICK", "CROSS", "WARN_SYM", "SPIN")
 THEME_BASE = {}
+THEME_KEYS = ("bg", "text", "selected", "error", "success", "warning")
+
+
+def theme_user():
+    """The colors the user chose with /theme: {key: '#rrggbb'}. Bad or unknown entries of config.json are ignored."""
+    t = globals().get("CFG", {}).get("theme")
+    return {k: t[k] for k in THEME_KEYS if isinstance(t, dict) and isinstance(t.get(k), str) and re.fullmatch(r"#[0-9a-f]{6}", t[k])}
 
 
 def ui_theme_rebuild():
@@ -13413,6 +13615,12 @@ def ui_theme_rebuild():
                 UI_LAYOUT[k] = v
             elif isinstance(UI_LAYOUT_BASE[k], int) and not isinstance(UI_LAYOUT_BASE[k], bool) and isinstance(v, int) and not isinstance(v, bool):
                 UI_LAYOUT[k] = max(1, min(500, v))
+    user = theme_user()  # the user's own choice (/theme) wins over every extension
+    for k, slot in (("error", "ERR"), ("success", "OK"), ("warning", "WARN")):
+        if k in user:
+            g[slot] = ansi(ui_sgr(user[k]))
+    if "selected" in user:
+        extra["MENU_SEL"] = extra["BTN_SEL"] = ansi(ui_sgr(user["selected"]))
     for k, par in THEME_EXTRA.items():  # a slot nobody set follows its parent
         g["C_" + k] = extra[k] if k in extra else (g[par] if par else "")
     for k, dflt in THEME_EXTRA_SYMBOLS.items():
@@ -15141,16 +15349,16 @@ def run_tests(argv):
     class TestPermissions(Base):
         def test_perm_cycle_and_tag(self):
             seen = []
-            for _ in range(3):
+            for _ in range(4):
                 seen.append(STATE.perm)
                 cycle_perm()
-            self.assertEqual(set(seen), {"default", "all", "ro"})  # three presses visit every mode...
+            self.assertEqual(seen, ["default", "all", "read", "ask"])  # four presses visit every mode, ask sits between read and default...
             self.assertEqual(STATE.perm, seen[0])                   # ...and come back to where it started
             self.assertTrue(perm_tag() or STATE.perm == "default")
 
         def test_read_only_blocks_writes_but_allows_reads(self):
             q = self.put("a.txt", "hi\n")
-            set_perm("ro")
+            set_perm("read")
             self.assertIn("READ ONLY", exec_tool("file", {"action": "write", "path": q, "content": "x"}))
             self.assertIn("READ ONLY", exec_tool("file", {"action": "edit", "path": q, "old": "hi", "new": "x"}))
             self.assertIn("READ ONLY", exec_tool("cmd", {"command": "touch z"}))
@@ -15166,6 +15374,148 @@ def run_tests(argv):
             self.assertIn("READ ONLY", perm_block("bg", {}))
 
     # ---------------------------------------------------------------- tool dispatch and text-mode tools
+    class TestAskMode(Base):
+        def setUp(self):
+            super().setUp()
+            STATE.perm = "ask"
+
+        def test_ask_sits_between_read_and_default(self):
+            self.assertEqual(PERMS, ("read", "ask", "default", "all"))
+            for word, want in (("ro", "read"), ("read", "read"), ("ask", "ask"), ("2", "ask"), ("default", "default"), ("all", "all")):
+                cmd_permission(word)
+                self.assertEqual(STATE.perm, want, word)
+
+        def test_every_tool_asks_and_deny_refuses(self):
+            q = self.put("a.txt", "hi\n")
+            with patched("confirm", return_value=False) as c:
+                for name, a in (("file", {"action": "read", "path": q}), ("memory", {"action": "list"}), ("history", {}), ("search", {"action": "search", "query": "x"}),
+                                ("skill", {"name": "x"}), ("bg", {"action": "list"})):
+                    self.assertIn("REFUSED", exec_tool(name, a), name)
+                self.assertEqual(c.call_count, 6)
+            with patched("confirm", return_value=True) as c:
+                self.assertIn("hi", exec_tool("file", {"action": "read", "path": q}))
+                self.assertEqual(c.call_count, 1)
+
+        def test_cmd_and_request_ask_once_in_their_own_box(self):
+            with patched("confirm") as c:
+                self.assertEqual(ask_tool("cmd", {"command": "ls"}), "")
+                self.assertEqual(ask_tool("request", {}), "")
+                c.assert_not_called()
+
+        def test_every_command_asks_even_a_read_only_one_and_nothing_is_remembered(self):
+            STATE.chat = {"id": "ask-mode-chat"}
+            with patched("boxed", return_value=False):
+                with patched("choose", return_value=0) as ch:
+                    self.assertEqual(cmd_ask("ls"), "")
+                    self.assertEqual(cmd_ask("ls"), "")
+                    self.assertEqual(ch.call_count, 2)  # no Always: the second run asks again
+                    self.assertEqual(ch.call_args[0][2].items, ["Allow", "Deny"])
+                with patched("choose", return_value=1):
+                    self.assertIn("REFUSED", cmd_ask("ls"))
+
+        def test_no_sandbox_in_ask_mode(self):
+            with patched("SANDBOX", "/usr/bin/firejail"):
+                self.assertEqual(sandbox_args(self.tmp), [])
+                self.assertTrue(perm_unboxed())
+            STATE.perm = "default"
+            self.assertFalse(perm_unboxed())
+
+        def test_tools_are_not_run_in_parallel_and_sub_agents_ask_too(self):
+            self.assertFalse(ro_call({"name": "search", "arguments": "{}"}))
+            STATE.perm = "default"
+            self.assertTrue(ro_call({"name": "search", "arguments": "{}"}))
+            STATE.perm = "ask"
+            self.put("b.txt", "sub\n")
+            job = SubAgent("sa0")
+            with patched("confirm", return_value=False) as c:
+                self.assertIn("REFUSED", sub_exec("read", {"path": self.path("b.txt")}, job))
+                self.assertIn("Sub-Agent sa0", c.call_args[0][0])
+            with patched("confirm", return_value=True):
+                self.assertIn("sub", sub_exec("read", {"path": self.path("b.txt")}, job))
+
+        def test_the_ai_is_told_about_the_mode(self):
+            self.assertIn("ASK", perm_note())
+            self.assertIn("ASK", safety_line()[1])
+
+    class TestTheme(Base):
+        def setUp(self):
+            super().setUp()
+            self.addCleanup(ui_theme_rebuild)  # runs after tearDown has put CFG back: no test leaks its colors
+
+        def test_parse(self):
+            self.assertEqual(theme_parse("#F80"), "#ff8800")
+            self.assertEqual(theme_parse("ff8800"), "#ff8800")
+            self.assertEqual(theme_parse("#ff8800"), "#ff8800")
+            self.assertEqual(theme_parse("red"), dict(THEME_NAMED)["red"])
+            self.assertEqual(theme_parse("default"), "")
+            for bad in ("bad", "#12", "banana", "#gggggg", "ff88"):
+                self.assertIsNone(theme_parse(bad), bad)
+
+        def test_user_theme_ignores_bad_entries(self):
+            CFG["theme"] = {"error": "#ff0000", "ok": "#00ff00", "text": "red", "selected": 5}
+            self.assertEqual(theme_user(), {"error": "#ff0000"})
+            CFG["theme"] = "nonsense"
+            self.assertEqual(theme_user(), {})
+
+        def test_colors_are_applied_and_reset(self):
+            with patched("COLOR", True):
+                cmd_theme("error #ff0000")
+                cmd_theme("success #00ff00")
+                cmd_theme("warning #0000ff")
+                cmd_theme("selected #123456")
+                self.assertEqual(ERR, "\033[38;2;255;0;0m")
+                self.assertEqual(OK, "\033[38;2;0;255;0m")
+                self.assertEqual(WARN, "\033[38;2;0;0;255m")
+                self.assertEqual(C_MENU_SEL, "\033[38;2;18;52;86m")
+                self.assertEqual(C_RESULT_ERR, ERR)  # a slot that follows its parent follows the new color too
+                self.assertEqual(CFG["theme"]["error"], "#ff0000")
+                cmd_theme("error default")
+                self.assertNotIn("error", CFG["theme"])
+                cmd_theme("reset")
+                self.assertEqual(CFG["theme"], {})
+                self.assertEqual(ERR, THEME_BASE["ERR"])
+
+        def test_bad_input_changes_nothing(self):
+            cmd_theme("error banana")
+            cmd_theme("nothing red")
+            self.assertEqual(CFG["theme"], {})
+
+        def test_background_and_text_go_to_the_terminal_and_are_put_back(self):
+            fake = mock.Mock()
+            fake.isatty.return_value = True
+            sent = lambda: "".join(c[0][0] for c in fake.write.call_args_list)
+            with patched("COLOR", True), mock.patch.object(sys, "stdout", fake):
+                CFG["theme"] = {"bg": "#1e1e2e", "text": "#cdd6f4"}
+                theme_terminal_apply()
+                self.assertIn("\033]11;rgb:1e/1e/2e\033\\", sent())
+                self.assertIn("\033]10;rgb:cd/d6/f4\033\\", sent())
+                fake.write.reset_mock()
+                CFG["theme"] = {"bg": "#1e1e2e"}
+                theme_terminal_apply()  # the text color was removed: it is reset, the background is written again
+                self.assertIn("\033]110\033\\", sent())
+                fake.write.reset_mock()
+                theme_terminal_restore()
+                self.assertEqual(sent(), "\033]111\033\\")
+                fake.write.reset_mock()
+                theme_terminal_restore()
+                self.assertEqual(sent(), "")  # nothing is left to put back
+
+        def test_nothing_is_written_without_a_terminal(self):
+            fake = mock.Mock()
+            fake.isatty.return_value = False
+            with mock.patch.object(sys, "stdout", fake):
+                CFG["theme"] = {"bg": "#1e1e2e"}
+                theme_terminal_apply()
+            fake.write.assert_not_called()
+
+        def test_completion_and_help(self):
+            self.assertIn("/theme", dict(HELP))
+            self.assertIn("/permission", dict(HELP))
+            self.assertNotIn("/mode", dict(HELP))
+            self.assertEqual([k for k, _ in slash_args("/theme", [])][:6], [k for k, _ in THEME_SLOTS])
+            self.assertIn("red", [k for k, _ in slash_args("/theme", ["error"])])
+            self.assertEqual([k for k, _ in slash_args("/permission", [])], ["read", "ask", "default", "all"])
+
     class TestToolDispatch(Base):
         def test_unknown_tool(self):
             self.assertIn("no tool 'wat'", exec_tool("wat", {}))
@@ -15763,6 +16113,12 @@ def run_tests(argv):
 
     # ---------------------------------------------------------------- config file
     class TestConfig(Base):
+        def test_new_model_has_no_base_url_and_no_max_tokens(self):
+            self.assertEqual(DEFAULT_CFG["model"]["base_url"], "")
+            self.assertIsNone(DEFAULT_CFG["model"]["max_tokens"])
+            self.assertEqual(model_value(DEFAULT_CFG["model"], "base_url", "text"), "(none)")
+            self.assertEqual(model_value(DEFAULT_CFG["model"], "max_tokens", "int"), "(none)")
+
         def test_save_and_load_roundtrip(self):
             CFG["memory"]["a"] = "Việt"
             save_cfg()
@@ -17740,9 +18096,9 @@ for line in sys.stdin:
         def test_slash_command_can_be_blocked_by_hook(self):
             with self.make("""
                 def setup(api):
-                    api.on("slash_command", lambda cmd, arg, chat: "locked" if cmd == "/mode" else None)
+                    api.on("slash_command", lambda cmd, arg, chat: "locked" if cmd == "/permission" else None)
             """):
-                self.assertIn("locked", ext_py_veto("slash_command", "/mode", "", new_chat()))
+                self.assertIn("locked", ext_py_veto("slash_command", "/permission", "", new_chat()))
                 self.assertEqual(ext_py_veto("slash_command", "/copy", "", new_chat()), "")
 
         def test_deep_theme_slots_follow_parents_and_can_be_set(self):
@@ -17805,7 +18161,7 @@ for line in sys.stdin:
 
         def test_cmd_functions_exist(self):
             for fn in ("cmd_connect", "cmd_model", "cmd_compact", "cmd_copy", "cmd_redo", "cmd_diff", "cmd_doctor", "cmd_export", "cmd_import", "cmd_price", "cmd_session", "cmd_branch",
-                       "cmd_btw", "cmd_setting", "cmd_key", "cmd_mode", "cmd_skill", "cmd_market", "market_skills", "market_ext", "cmd_mcp_auth", "cmd_cd"):
+                       "cmd_btw", "cmd_setting", "cmd_key", "cmd_permission", "cmd_theme", "cmd_skill", "cmd_market", "market_skills", "market_ext", "cmd_mcp_auth", "cmd_cd"):
                 with self.subTest(cmd=fn):
                     self.assertTrue(callable(getattr(me, fn, None)), fn)
 
@@ -18093,7 +18449,7 @@ for line in sys.stdin:
                     api.tool("poke", "Changes.", {}, lambda a: "done", who="both")
             """
             with self.make(code):
-                STATE.perm = "ro"
+                STATE.perm = "read"
                 job = SubAgent("sa0")
                 self.assertEqual(exec_tool("peek", {}), "seen")
                 self.assertIn("READ ONLY", exec_tool("poke", {}))
@@ -18512,13 +18868,13 @@ for line in sys.stdin:
             """
             with self.make(code):
                 self.run_with([("ok", [])])
-                set_perm("ro")
+                set_perm("read")
                 ext_py_emit("startup")
                 ext_py_emit("shutdown")
                 api = ext_py()["apis"][0]
                 self.assertTrue(api.use("m1"))
                 self.assertFalse(api.use("nope"))
-                self.assertEqual(api.log, [("start", "hi"), ("end", 1, False), ("mode", "default", "ro"), ("up",), ("down",), ("model", "m1")])
+                self.assertEqual(api.log, [("start", "hi"), ("end", 1, False), ("mode", "default", "read"), ("up",), ("down",), ("model", "m1")])
 
         def test_stream_delta_changes_hides_and_cut_stream(self):
             code = """
@@ -19589,7 +19945,7 @@ for line in sys.stdin:
 
     # ---------------------------------------------------------------- run
     groups = [TestTextHelpers, TestMarkdown, TestEncoding, TestFileRead, TestFileWrite, TestFileEdit, TestAgents, TestGuard, TestReadonly, TestCmdAsk,
-              TestRunCmd, TestPermissions, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestHarness, TestOsName, TestCdCommand, TestMarketExtensions, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
+              TestRunCmd, TestPermissions, TestAskMode, TestTheme, TestToolDispatch, TestFastAI, TestFastAISwitch, TestSubCommand, TestHarness, TestOsName, TestCdCommand, TestMarketExtensions, TestSubSessions, TestSessionViews, TestProjects, TestFastAIServer, TestAnthropic, TestLogin, TestAccounts, TestMenuDisabled, TestMemory, TestConfig, TestKeys, TestKeyReader, TestInputBox, TestHistory, TestChats, TestJournal, TestSnapshot,
               TestDeleteHelpers, TestSkillParsing, TestSkillTool, TestWebHelpers, TestWebFetch, TestMcp, TestOAuthHelpers, TestPrice, TestModels,
               TestTransfer, TestSystemPrompt, TestImages, TestDiff, TestWiring, TestExtension, TestSessions, TestSafecmd, TestPythonExtension, TestDeepExtension, TestMoreHooks, TestUpdate, TestUpdateNpm, TestLifecycleHooks, TestUiDeep]
     loader, suite = unittest.TestLoader(), unittest.TestSuite()
